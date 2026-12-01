@@ -1,0 +1,51 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./*"],
+      "@momento/domain": ["./packages/domain/src/index.ts"],
+      "@momento/domain/*": ["./packages/domain/src/*"],
+      "@momento/validation": ["./packages/validation/src/index.ts"],
+      "@momento/validation/*": ["./packages/validation/src/*"],
+      "@momento/database": ["./packages/database/src/index.ts"],
+      "@momento/database/*": ["./packages/database/src/*"],
+      "@momento/auth": ["./packages/auth/src/index.ts"],
+      "@momento/auth/*": ["./packages/auth/src/*"],
+      "@momento/printing": ["./packages/printing/src/index.ts"],
+      "@momento/printing/*": ["./packages/printing/src/*"],
+      "@momento/sync": ["./packages/sync/src/index.ts"],
+      "@momento/sync/*": ["./packages/sync/src/*"],
+      "@momento/reporting": ["./packages/reporting/src/index.ts"],
+      "@momento/reporting/*": ["./packages/reporting/src/*"],
+      "@momento/core": ["./packages/core/src/index.ts"],
+      "@momento/core/*": ["./packages/core/src/*"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "types/**/*.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts"
+  ],
+  "exclude": ["node_modules", "apps/desktop/dist", ".next"]
+}

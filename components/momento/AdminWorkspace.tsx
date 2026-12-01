@@ -1,0 +1,359 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { Database, Printer, RefreshCw, ShieldCheck } from 'lucide-react';
+import { formatCairoDateTime, type Locale, type OrganizationBranchSettings } from '@momento/domain';
+import { apiClient } from './api-client';
+
+export function AdminWorkspace({
+  locale,
+  onRefreshGlobal,
+}: {
+  locale: Locale;
+  onRefreshGlobal: () => Promise<void>;
+}) {
+  const [state, setState] = useState<{
+    settings: OrganizationBranchSettings;
+    printerStatus: { mode: string; target: string; connected: boolean; hardwareVerified: boolean; details: string };
+    sync: {
+      cloudConfigured: boolean;
+      counts: Record<string, number>;
+      deadLetterCount: number;
+      recentEvents: Array<Record<string, unknown>>;
+      deadLetters: Array<Record<string, unknown>>;
+    };
+    backups: Array<Record<string, unknown>>;
+    auditLogs: Array<Record<string, unknown>>;
+  } | null>(null);
+
+  const [form, setForm] = useState<Partial<OrganizationBranchSettings>>({});
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const load = async () => {
+    const res = await apiClient.request<NonNullable<typeof state>>('/api/admin');
+    setState(res);
+    setForm(res.settings);
+  };
+
+  useEffect(() => {
+    let active = true;
+    apiClient.request<NonNullable<typeof state>>('/api/admin').then((res) => {
+      if (active) {
+        setState(res);
+        setForm(res.settings);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiClient.request('/api/admin', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'update_settings', settings: form }),
+      });
+      await load();
+      await onRefreshGlobal();
+      setMsg('Branch, tax, and printer settings updated.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Failed to save settings');
+    }
+  };
+
+  const handleTestPrint = async () => {
+    const res = await apiClient.request<{ printJob: { status: string; errorMessage?: string } }>('/api/admin', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'test_print' }),
+    });
+    setMsg(`Test print status: ${res.printJob.status}${res.printJob.errorMessage ? ` (${res.printJob.errorMessage})` : ''}`);
+  };
+
+  const handleRunSync = async () => {
+    const res = await apiClient.request<{ result: { offline: boolean; synced: number; retried: number } }>('/api/admin', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'sync_run' }),
+    });
+    await load();
+    setMsg(
+      res.result.offline
+        ? 'Cloud sync not configured (Supabase keys unset). Local operations remain queued safely.'
+        : `Sync batch processed: ${res.result.synced} synced, ${res.result.retried} retried.`
+    );
+  };
+
+  const handleCreateBackup = async () => {
+    const res = await apiClient.request<{ backup: { filePath: string; sha256Checksum: string } }>('/api/admin', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'create_backup' }),
+    });
+    await load();
+    setMsg(`Hot SQLite backup created & verified: ${res.backup.sha256Checksum.slice(0, 12)}...`);
+  };
+
+  const handleVerifyRestore = async (backupId: string) => {
+    try {
+      const res = await apiClient.request<{ verified: boolean; testedPath: string }>('/api/admin', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'verify_restore', backupId }),
+      });
+      setMsg(`Backup restoration test ${res.verified ? 'PASSED' : 'FAILED'} (${res.testedPath})`);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Restore verification failed');
+    }
+  };
+
+  if (!state) return <div className="p-8 text-xs text-stone-500">Loading administration panel...</div>;
+
+  return (
+    <div className="space-y-6">
+      {msg && (
+        <div className="p-3 rounded-xl bg-stone-100 dark:bg-stone-800 text-xs flex justify-between">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg(null)} className="underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Branch, Tax & Printer Settings */}
+      <form
+        onSubmit={handleSaveSettings}
+        className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold">Branch, Tax & Receipt Configuration</h3>
+          <span className="text-xs text-stone-500">
+            Currency: EGP · Timezone: Africa/Cairo · Thermal receipts are NOT official ETA e-Receipts
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div>
+            <label className="block text-stone-500 mb-1">Organization Name</label>
+            <input
+              value={form.organizationName || ''}
+              onChange={(e) => setForm({ ...form, organizationName: e.target.value })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+            />
+          </div>
+          <div>
+            <label className="block text-stone-500 mb-1">Branch Name</label>
+            <input
+              value={form.branchName || ''}
+              onChange={(e) => setForm({ ...form, branchName: e.target.value })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+            />
+          </div>
+          <div>
+            <label className="block text-stone-500 mb-1">Receipt Width</label>
+            <select
+              value={form.receiptWidthMm || 80}
+              onChange={(e) => setForm({ ...form, receiptWidthMm: Number(e.target.value) as 58 | 80 })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+            >
+              <option value={80}>80mm Thermal</option>
+              <option value={58}>58mm Thermal</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+          <div>
+            <label className="block text-stone-500 mb-1">Tax Rate (bps, 1400 = 14%)</label>
+            <input
+              type="number"
+              min={0}
+              max={5000}
+              value={form.taxBps ?? 0}
+              onChange={(e) => setForm({ ...form, taxBps: Number(e.target.value) })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-stone-500 mb-1">Service Charge (bps)</label>
+            <input
+              type="number"
+              min={0}
+              max={5000}
+              value={form.serviceChargeBps ?? 0}
+              onChange={(e) => setForm({ ...form, serviceChargeBps: Number(e.target.value) })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-stone-500 mb-1">Printer Mode</label>
+            <select
+              value={form.printerMode || 'simulator'}
+              onChange={(e) => setForm({ ...form, printerMode: e.target.value as 'simulator' | 'windows_usb' })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+            >
+              <option value="simulator">ESC/POS Simulator (Testing)</option>
+              <option value="windows_usb">Windows USB / Spooler Share</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-stone-500 mb-1">Printer Target / Share Name</label>
+            <input
+              value={form.printerTarget || ''}
+              onChange={(e) => setForm({ ...form, printerTarget: e.target.value })}
+              className="w-full min-h-[40px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 font-mono"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 pt-2 text-xs">
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(form.taxInclusive)}
+                onChange={(e) => setForm({ ...form, taxInclusive: e.target.checked })}
+              />
+              <span>Prices Tax-Inclusive</span>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(form.allowPartialPayments)}
+                onChange={(e) => setForm({ ...form, allowPartialPayments: e.target.checked })}
+              />
+              <span>Allow Partial Payments</span>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(form.egyptEReceiptEnabled)}
+                onChange={(e) => setForm({ ...form, egyptEReceiptEnabled: e.target.checked })}
+              />
+              <span>Egyptian e-Receipt Integration Boundary Enabled</span>
+            </label>
+          </div>
+
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={handleTestPrint}
+              className="min-h-[40px] px-4 rounded-xl border border-stone-300 dark:border-stone-700 font-medium flex items-center gap-1.5"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Test Print</span>
+            </button>
+            <button type="submit" className="min-h-[40px] px-5 rounded-xl bg-amber-800 text-white font-semibold">
+              Save Configuration
+            </button>
+          </div>
+        </div>
+        <div className="text-[11px] text-stone-500 border-t border-stone-100 dark:border-stone-800 pt-2">
+          Printer Hardware Status: {state.printerStatus.details}
+        </div>
+      </form>
+
+      {/* Offline Sync & Backups */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold flex items-center gap-2">
+              <RefreshCw className="w-4 h-4" />
+              <span>Offline Sync Outbox</span>
+            </h3>
+            <button
+              type="button"
+              onClick={handleRunSync}
+              className="min-h-[36px] px-3 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-medium"
+            >
+              Sync Now
+            </button>
+          </div>
+          <div className="text-xs text-stone-500">
+            Cloud Transport: {state.sync.cloudConfigured ? 'Supabase Configured' : 'Offline-Only (Local SQLite Authoritative)'} · Pending:{' '}
+            {state.sync.counts.pending || 0} · Synced: {state.sync.counts.synced || 0} · Dead Letters:{' '}
+            {state.sync.deadLetterCount}
+          </div>
+          <div className="divide-y divide-stone-100 dark:divide-stone-800 max-h-56 overflow-y-auto text-xs">
+            {state.sync.recentEvents.map((ev) => (
+              <div key={String(ev.id)} className="py-2 flex justify-between gap-2">
+                <div>
+                  <div className="font-mono font-medium">{String(ev.event_type)}</div>
+                  <div className="text-[11px] text-stone-500 font-mono">{String(ev.idempotency_key)}</div>
+                </div>
+                <span className="font-mono">{String(ev.status)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold flex items-center gap-2">
+              <Database className="w-4 h-4" />
+              <span>SQLite Hot Backups & Restoration Tests</span>
+            </h3>
+            <button
+              type="button"
+              onClick={handleCreateBackup}
+              className="min-h-[36px] px-3 rounded-lg bg-amber-800 text-white text-xs font-medium"
+            >
+              Create Verified Backup
+            </button>
+          </div>
+          <div className="divide-y divide-stone-100 dark:divide-stone-800 max-h-56 overflow-y-auto text-xs">
+            {state.backups.length === 0 ? (
+              <p className="py-6 text-center text-stone-500">No backups created yet.</p>
+            ) : (
+              state.backups.map((b) => (
+                <div key={String(b.id)} className="py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-mono truncate">{String(b.file_path)}</div>
+                    <div className="text-[11px] text-stone-500 font-mono">
+                      SHA256: {String(b.sha256_checksum).slice(0, 14)}… · {String(b.size_bytes)} B
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyRestore(String(b.id))}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-stone-300 dark:border-stone-700 whitespace-nowrap"
+                  >
+                    Verify Restore
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Audit Trail */}
+      <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 overflow-x-auto">
+        <h3 className="text-sm font-bold mb-3 flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4" />
+          <span>Security & Financial Audit Trail</span>
+        </h3>
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500">
+              <th className="py-2 text-start">Time (Cairo)</th>
+              <th className="py-2 text-start">Actor</th>
+              <th className="py-2 text-start">Action</th>
+              <th className="py-2 text-start">Entity</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
+            {state.auditLogs.map((a) => (
+              <tr key={String(a.id)}>
+                <td className="py-2 font-mono">{formatCairoDateTime(String(a.created_at), locale)}</td>
+                <td className="py-2">{String(a.actor_name || 'System')}</td>
+                <td className="py-2 font-mono">{String(a.action)}</td>
+                <td className="py-2 font-mono text-stone-500">
+                  {String(a.entity_type)}:{String(a.entity_id).slice(0, 8)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
