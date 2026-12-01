@@ -177,7 +177,7 @@ export function buildLocalServer(options?: {
         wsClients.delete(client);
         continue;
       }
-      const verified = verifySessionToken(db, client.token);
+      const verified = verifySessionToken(db, client.token, networkConfig.requireDeviceApproval);
       if (!verified) {
         wsClients.delete(client);
         client.socket.close(4001, 'SESSION_EXPIRED_OR_REVOKED');
@@ -201,7 +201,7 @@ export function buildLocalServer(options?: {
     permission?: Permission
   ): AuthEmployee {
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-    const emp = verifySessionToken(db, token);
+    const emp = verifySessionToken(db, token, networkConfig.requireDeviceApproval);
     if (!emp) {
       const err = new Error('UNAUTHORIZED');
       (err as Error & { statusCode?: number }).statusCode = 401;
@@ -283,6 +283,7 @@ export function buildLocalServer(options?: {
     try {
       const res = authenticateEmployee(db, {
         ...parsed,
+        requireApproval: networkConfig.requireDeviceApproval,
         deviceToken,
         ipAddress: ip,
         isLoopback: isLoopbackIp(ip),
@@ -843,7 +844,7 @@ export function buildLocalServer(options?: {
       }
 
       const completeWsAuth = (token: string | null) => {
-        const employee = verifySessionToken(db, token);
+        const employee = verifySessionToken(db, token, networkConfig.requireDeviceApproval);
         if (!employee || !token) {
           socket.close(4001, 'UNAUTHORIZED');
           return false;
