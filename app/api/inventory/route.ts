@@ -8,6 +8,9 @@ import {
   getMenuCatalog,
   listInventoryState,
   recordStockCount,
+  updateCategory,
+  updateIngredient,
+  updateProduct,
   upsertRecipe,
 } from '@momento/core';
 import {
@@ -16,6 +19,9 @@ import {
   createProductSchema,
   stockAdjustmentSchema,
   stockCountSchema,
+  updateCategorySchema,
+  updateIngredientSchema,
+  updateProductSchema,
   upsertRecipeSchema,
 } from '@momento/validation';
 
@@ -53,13 +59,25 @@ export async function POST(req: NextRequest) {
       const parsed = createCategorySchema.parse(body);
       return NextResponse.json({ menu: createCategory(db, actor, parsed) }, { status: 201 });
     }
+    if (action === 'update_category') {
+      const parsed = updateCategorySchema.parse(body);
+      return NextResponse.json({ menu: updateCategory(db, actor, parsed) });
+    }
     if (action === 'create_product') {
       const parsed = createProductSchema.parse(body);
       return NextResponse.json({ menu: createProduct(db, actor, parsed) }, { status: 201 });
     }
+    if (action === 'update_product') {
+      const parsed = updateProductSchema.parse(body);
+      return NextResponse.json({ menu: updateProduct(db, actor, parsed) });
+    }
     if (action === 'create_ingredient') {
       const parsed = createIngredientSchema.parse(body);
       return NextResponse.json({ inventory: createIngredient(db, actor, parsed) }, { status: 201 });
+    }
+    if (action === 'update_ingredient') {
+      const parsed = updateIngredientSchema.parse(body);
+      return NextResponse.json({ inventory: updateIngredient(db, actor, parsed) });
     }
     if (action === 'upsert_recipe') {
       const parsed = upsertRecipeSchema.parse(body);

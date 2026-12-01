@@ -31,15 +31,24 @@ import {
   createOrder,
   createPurchaseInvoice,
   createSupplier,
+  deleteSampleCustomer,
+  getBranchSettings,
+  getEgyptianCafeStarterCatalogue,
   getMenuCatalog,
+  importCatalogueBundle,
   listInventoryState,
   listPurchasingState,
+  listStaffAndCustomers,
+  listTables,
   openCashShift,
   payOrder,
   recordStockCount,
   recordSupplierReturn,
   refundOrder,
   toggleEmployeeActive,
+  updateIngredient,
+  updateProduct,
+  upsertRecipe,
 } from '@momento/core';
 import { buildEscPosPayload } from '@momento/printing';
 import { buildLocalServer } from '../apps/local-server/src/server';
@@ -341,7 +350,7 @@ describe('LAN Networking, Device Authorization & Authenticated WebSockets', () =
     const prevApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL;
     process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL = 'true';
 
-    const { app, db } = buildLocalServer({
+    const { app, db, broadcast } = buildLocalServer({
       dbPath,
       networkConfig: {
         mode: 'lan',
@@ -401,7 +410,6 @@ describe('LAN Networking, Device Authorization & Authenticated WebSockets', () =
       headers: { authorization: `Bearer ${ownerToken}` },
     });
     expect(approveRes.statusCode).toBe(200);
-    // Use approveLanDevice assertion cleanly too
     const loginAfterApprove = authenticateEmployee(db, {
       mode: 'pin',
       pin: '9999',
@@ -412,9 +420,10 @@ describe('LAN Networking, Device Authorization & Authenticated WebSockets', () =
     });
     expect(verifySessionToken(db, loginAfterApprove.token)).not.toBeNull();
 
-    // Unauthenticated WebSocket MUST be closed with 4001
+    // Unauthenticated WebSocket MUST be closed with 4001 after handshake timeout or invalid payload
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      ws.on('open', () => ws.send(JSON.stringify({ type: 'noop' })));
       ws.on('close', (code) => {
         expect(code).toBe(4001);
         resolve();
@@ -422,23 +431,75 @@ describe('LAN Networking, Device Authorization & Authenticated WebSockets', () =
       ws.on('error', reject);
     });
 
-    // Authenticated WebSocket connects and receives branch-scoped greeting
+    // Query-string tokens MUST be rejected with 4001 TOKEN_IN_QUERY_FORBIDDEN
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(ownerToken)}`);
-      ws.on('message', (data) => {
-        const msg = JSON.parse(data.toString()) as { event: string; branchId?: string };
-        expect(msg.event).toBe('ws:connected');
-        expect(msg.branchId).toBe(ownerEmp.branchId);
-        ws.close();
+      ws.on('close', (code) => {
+        expect(code).toBe(4001);
         resolve();
       });
       ws.on('error', reject);
     });
 
-    // Revoke device immediately invalidates active session token
-    revokeLanDevice(db, ownerEmp, 'waiter-tab-01');
+    // Authenticated WebSocket via Sec-WebSocket-Protocol connects & isolates cross-branch broadcasts
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, ['momento-auth', ownerToken]);
+      const received: Array<{ event: string }> = [];
+      ws.on('message', (data) => {
+        try {
+          const msg = JSON.parse(data.toString()) as {
+            event: string;
+            branchId?: string;
+            payload?: { ownBranch?: boolean };
+          };
+          received.push(msg);
+          if (msg.event === 'ws:connected') {
+            expect(msg.branchId).toBe(ownerEmp.branchId);
+            broadcast('order:created', { secret: true }, 'other-branch-id');
+            broadcast('order:created', { ownBranch: true }, ownerEmp.branchId);
+          } else if (msg.event === 'order:created') {
+            expect(received.filter((m) => m.event === 'order:created')).toHaveLength(1);
+            expect(msg.payload).toEqual({ ownBranch: true });
+            ws.close();
+            resolve();
+          }
+        } catch (err) {
+          ws.close();
+          reject(err);
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Post-connect first-frame JSON auth connects, then revoking device closes live socket with 4001
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      let authenticated = false;
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'auth', token: loginAfterApprove.token }));
+      });
+      ws.on('message', async (data) => {
+        const msg = JSON.parse(data.toString()) as { event: string };
+        if (msg.event === 'ws:connected') {
+          authenticated = true;
+          await app.inject({
+            method: 'POST',
+            url: '/api/admin/devices/waiter-tab-01/revoke',
+            headers: { authorization: `Bearer ${ownerToken}` },
+          });
+        }
+      });
+      ws.on('close', (code) => {
+        expect(authenticated).toBe(true);
+        expect(code).toBe(4001);
+        resolve();
+      });
+      ws.on('error', reject);
+    });
+
     expect(verifySessionToken(db, loginAfterApprove.token)).toBeNull();
     void approveLanDevice;
+    void revokeLanDevice;
 
     if (prevApproval === undefined) {
       delete process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL;
@@ -711,6 +772,201 @@ describe('Electron Lifecycle, Arabic ESC/POS Codepage & Backup Key Rotation / Re
 
     closeDatabase(dbPath);
     closeDatabase(restorePath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe('Egyptian Café Starter Catalogue, Transactional Import & Editing', () => {
+  it('imports broad starter menu, enforces RBAC/rollback/idempotency, isolates branches, and supports editing & sample cleanup', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momento-cat-import-'));
+    const dbPath = path.join(tmpDir, 'catalogue.sqlite');
+    const { app, db } = buildLocalServer({
+      dbPath,
+      networkConfig: {
+        mode: 'localhost',
+        bindHost: '127.0.0.1',
+        port: 0,
+        allowedSubnets: ['127.0.0.1/32'],
+        requireDeviceApproval: false,
+        lanUrls: [],
+      },
+    });
+
+    const setup = await app.inject({
+      method: 'POST',
+      url: '/api/auth/setup',
+      payload: {
+        organizationName: 'Momento Zamalek',
+        branchName: 'Zamalek Flagship',
+        ownerFullName: 'Owner',
+        username: 'owner',
+        password: 'OwnerPassword123',
+        pin: '9999',
+      },
+    });
+    expect(setup.statusCode).toBe(201);
+    const ownerToken = setup.json().token as string;
+    const ownerEmp = setup.json().employee;
+
+    // Create a cashier -> must be rejected (403 FORBIDDEN) from importing or editing catalogue
+    createEmployee(db, ownerEmp, {
+      fullName: 'Cashier',
+      username: 'cashier1',
+      password: 'CashierPassword123',
+      pin: '1111',
+      role: 'cashier',
+      baseSalaryPiastres: 400000,
+    });
+    const cashierAuth = authenticateEmployee(db, {
+      mode: 'password',
+      username: 'cashier1',
+      password: 'CashierPassword123',
+      deviceId: 'pos-01',
+      ipAddress: '127.0.0.1',
+      isLoopback: true,
+    });
+
+    const forbiddenRes = await app.inject({
+      method: 'POST',
+      url: '/api/catalogue/import',
+      headers: { authorization: `Bearer ${cashierAuth.token}` },
+      payload: { useStarter: true },
+    });
+    expect(forbiddenRes.statusCode).toBe(403);
+
+    // Transactional rollback test: bad recipe SKU rolls back all inserted categories/ingredients/products
+    const badBundle = getEgyptianCafeStarterCatalogue();
+    badBundle.recipes.push({
+      productSku: 'NON-EXISTENT-SKU-999',
+      variantNameEn: null,
+      lines: [{ ingredientNameEn: 'Arabica Espresso Beans', quantity: 10 }],
+    });
+    expect(() => importCatalogueBundle(db, ownerEmp, badBundle)).toThrow(/IMPORT_UNKNOWN_PRODUCT_SKU/);
+    expect(getMenuCatalog(db, ownerEmp.branchId).categories).toHaveLength(0);
+    expect(getMenuCatalog(db, ownerEmp.branchId).products).toHaveLength(0);
+    expect(listInventoryState(db, ownerEmp.branchId).ingredients).toHaveLength(0);
+
+    // Import full starter catalogue (default: actual stock = 0, sample customers = false)
+    const beforeSettings = getBranchSettings(db, ownerEmp.branchId);
+    const importRes = await app.inject({
+      method: 'POST',
+      url: '/api/catalogue/import',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: {
+        useStarter: true,
+        options: { includeTables: true, populateSuggestedOpeningStock: false, includeSampleCustomers: false },
+      },
+    });
+    expect(importRes.statusCode).toBe(201);
+    const summary1 = importRes.json();
+    expect(summary1.imported.categories).toBe(6);
+    expect(summary1.imported.products).toBeGreaterThanOrEqual(40);
+    expect(summary1.imported.ingredients).toBe(29);
+    expect(summary1.imported.recipes).toBeGreaterThanOrEqual(40);
+    expect(summary1.imported.suppliers).toBe(5);
+    expect(summary1.imported.tables).toBe(12);
+    expect(summary1.imported.sampleCustomers).toBe(0);
+    expect(summary1.actualStockInitialized).toBe(false);
+
+    // Tax rate & service charge must remain untouched
+    const afterSettings = getBranchSettings(db, ownerEmp.branchId);
+    expect(afterSettings.taxBps).toBe(beforeSettings.taxBps);
+    expect(afterSettings.serviceChargeBps).toBe(beforeSettings.serviceChargeBps);
+
+    // Actual stock must be 0 on all imported ingredients while suggested unit costs & minimum levels are set
+    const invState = listInventoryState(db, ownerEmp.branchId);
+    const ingredients = invState.ingredients as Array<Record<string, unknown>>;
+    expect(ingredients.length).toBe(29);
+    for (const ing of ingredients) {
+      expect(Number(ing.theoretical_qty)).toBe(0);
+      expect(Number(ing.physical_qty)).toBe(0);
+      expect(Number(ing.cost_per_unit_piastres)).toBeGreaterThan(0);
+      expect(Number(ing.minimum_level_qty)).toBeGreaterThan(0);
+    }
+
+    // Edit an imported product, ingredient, and recipe -> then re-import to verify duplicate safety & edit preservation
+    const menu = getMenuCatalog(db, ownerEmp.branchId);
+    const latte = menu.products.find((p) => p.sku === 'ESP-LAT')!;
+    expect(latte).toBeDefined();
+    expect(latte.variants.length).toBeGreaterThanOrEqual(2);
+    expect(latte.modifiers.length).toBeGreaterThanOrEqual(4);
+
+    updateProduct(db, ownerEmp, {
+      id: latte.id,
+      nameEn: 'Signature Caffè Latte',
+      basePricePiastres: 10500,
+    });
+
+    const beans = ingredients.find((i) => i.name_en === 'Arabica Espresso Beans')!;
+    updateIngredient(db, ownerEmp, {
+      id: String(beans.id),
+      costPerUnitPiastres: 185,
+      minimumLevelQty: 3000,
+    });
+
+    upsertRecipe(db, ownerEmp, {
+      productId: latte.id,
+      lines: [{ ingredientId: String(beans.id), quantity: 20 }],
+    });
+
+    const repeatRes = await app.inject({
+      method: 'POST',
+      url: '/api/catalogue/import',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: {
+        useStarter: true,
+        options: { includeTables: true, populateSuggestedOpeningStock: false, includeSampleCustomers: true },
+      },
+    });
+    expect(repeatRes.json().imported.categories).toBe(0);
+    expect(repeatRes.json().imported.products).toBe(0);
+    expect(repeatRes.json().imported.ingredients).toBe(0);
+    expect(repeatRes.json().imported.recipes).toBe(0);
+    expect(repeatRes.json().skippedDuplicates.categories).toBe(6);
+    expect(repeatRes.json().skippedDuplicates.products).toBe(menu.products.length);
+    expect(repeatRes.json().imported.sampleCustomers).toBe(3);
+
+    // Custom edits must remain intact after repeat import
+    const latteAfter = getMenuCatalog(db, ownerEmp.branchId).products.find((p) => p.sku === 'ESP-LAT')!;
+    expect(latteAfter.nameEn).toBe('Signature Caffè Latte');
+    expect(latteAfter.basePricePiastres).toBe(10500);
+
+    // Safe sample customer removal succeeds when zero orders exist, and rejects customers with order history
+    const staffCust = listStaffAndCustomers(db, ownerEmp.organizationId, ownerEmp.branchId);
+    const customers = staffCust.customers as Array<Record<string, unknown>>;
+    expect(customers).toHaveLength(3);
+    const sample1Id = String(customers[0].id);
+    const afterRemove = deleteSampleCustomer(db, ownerEmp, sample1Id);
+    expect(afterRemove.customers).toHaveLength(2);
+
+    const linkedCustId = String((afterRemove.customers as Array<Record<string, unknown>>)[0].id);
+    createOrder(db, ownerEmp, {
+      idempotencyKey: crypto.randomUUID(),
+      orderType: 'takeaway',
+      customerId: linkedCustId,
+      notes: '',
+      discountType: 'none',
+      discountValue: 0,
+      hold: false,
+      sendToKitchen: false,
+      items: [{ productId: latte.id, modifierIds: [], quantity: 1, notes: '' }],
+    });
+    expect(() => deleteSampleCustomer(db, ownerEmp, linkedCustId)).toThrow(/CUSTOMER_HAS_ORDER_HISTORY/);
+
+    // Branch isolation: Branch B sees zero of Branch A's imported items or sample customers
+    const branchBId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO branches (id, organization_id, name, created_at, updated_at) VALUES (?, ?, 'Maadi Branch', ?, ?)`
+    ).run(branchBId, ownerEmp.organizationId, nowIso, nowIso);
+    expect(getMenuCatalog(db, branchBId).categories).toHaveLength(0);
+    expect(getMenuCatalog(db, branchBId).products).toHaveLength(0);
+    expect(listInventoryState(db, branchBId).ingredients).toHaveLength(0);
+    expect(listTables(db, branchBId)).toHaveLength(0);
+    expect(listStaffAndCustomers(db, ownerEmp.organizationId, branchBId).customers).toHaveLength(0);
+
+    await app.close();
+    closeDatabase(dbPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

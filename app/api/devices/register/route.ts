@@ -8,7 +8,7 @@ export async function POST(req: NextRequest) {
   try {
     const clientIp = normalizeIp(req.headers.get('x-forwarded-for')?.split(',')[0] || '127.0.0.1');
     const netCfg = resolveServerNetworkConfig();
-    if (!isClientIpAllowed(clientIp, netCfg.mode === 'localhost' ? 'lan' : netCfg.mode, netCfg.allowedSubnets)) {
+    if (!isClientIpAllowed(clientIp, netCfg.mode, netCfg.allowedSubnets)) {
       return NextResponse.json({ error: 'UNTRUSTED_NETWORK_SUBNET' }, { status: 403 });
     }
     const db = getMomentoDb();

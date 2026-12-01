@@ -112,8 +112,16 @@ export function discoverLanAddresses(port: number): Array<{ interfaceName: strin
 export function resolveServerNetworkConfig(env: NodeJS.ProcessEnv = process.env): ServerNetworkConfig {
   const rawMode = (env.MOMENTO_NETWORK_MODE || 'localhost').toLowerCase();
   const mode: NetworkMode = rawMode === 'lan' ? 'lan' : 'localhost';
-  const port = Number(env.MOMENTO_LOCAL_SERVER_PORT || 4000);
-  const configuredHost = env.MOMENTO_LOCAL_SERVER_HOST?.trim();
+  const rawPort = Number(env.MOMENTO_LOCAL_SERVER_PORT);
+  const port =
+    env.MOMENTO_LOCAL_SERVER_PORT !== undefined &&
+    Number.isInteger(rawPort) &&
+    (rawPort === 0 || (rawPort >= 1024 && rawPort <= 65535))
+      ? rawPort
+      : 4000;
+  const rawHost = env.MOMENTO_LOCAL_SERVER_HOST?.trim();
+  const configuredHost =
+    rawHost && (isLoopbackIp(rawHost) || /^\d{1,3}(\.\d{1,3}){3}$/.test(rawHost)) ? rawHost : undefined;
 
   let bindHost = mode === 'lan' ? '0.0.0.0' : '127.0.0.1';
   if (configuredHost) {
@@ -137,7 +145,7 @@ export function resolveServerNetworkConfig(env: NodeJS.ProcessEnv = process.env)
   const allowedSubnets = (env.MOMENTO_ALLOWED_SUBNETS || '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(s));
 
   return {
     mode,

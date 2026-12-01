@@ -301,3 +301,147 @@ export const updateSettingsSchema = z.object({
   loyaltyPointValuePiastres: posInt.optional(),
   backupRetentionDays: posInt.max(365).optional(),
 });
+
+export const updateCategorySchema = z.object({
+  id: nonEmptyStr,
+  nameEn: z.string().trim().min(1).max(80),
+  nameAr: z.string().trim().min(1).max(80),
+  sortOrder: z.number().int().default(0),
+  isActive: z.boolean().default(true),
+});
+
+export const updateProductSchema = z.object({
+  id: nonEmptyStr,
+  categoryId: nonEmptyStr.optional(),
+  nameEn: z.string().trim().min(1).max(120).optional(),
+  nameAr: z.string().trim().min(1).max(120).optional(),
+  descriptionEn: z.string().trim().max(300).optional(),
+  descriptionAr: z.string().trim().max(300).optional(),
+  basePricePiastres: nonNegInt.optional(),
+  station: z.enum(['barista', 'kitchen']).optional(),
+  isActive: z.boolean().optional(),
+});
+
+export const updateIngredientSchema = z.object({
+  id: nonEmptyStr,
+  nameEn: z.string().trim().min(1).max(120).optional(),
+  nameAr: z.string().trim().min(1).max(120).optional(),
+  minimumLevelQty: z.number().min(0).optional(),
+  costPerUnitPiastres: nonNegInt.optional(),
+  location: z.string().trim().min(1).max(80).optional(),
+});
+
+export const catalogueImportSchema = z.object({
+  categories: z
+    .array(
+      z.object({
+        nameEn: z.string().trim().min(1).max(80),
+        nameAr: z.string().trim().min(1).max(80),
+        sortOrder: z.number().int().default(0),
+      })
+    )
+    .default([]),
+  ingredients: z
+    .array(
+      z.object({
+        nameEn: z.string().trim().min(1).max(120),
+        nameAr: z.string().trim().min(1).max(120),
+        unit: z.enum(['g', 'kg', 'ml', 'l', 'pcs']),
+        suggestedMinimumLevelQty: z.number().min(0),
+        suggestedCostPerUnitPiastres: nonNegInt,
+        suggestedParQty: z.number().min(0).default(0),
+        location: z.string().trim().default('main_store'),
+      })
+    )
+    .default([]),
+  products: z
+    .array(
+      z.object({
+        categoryNameEn: nonEmptyStr,
+        sku: z.string().trim().min(2).max(40),
+        nameEn: z.string().trim().min(1).max(120),
+        nameAr: z.string().trim().min(1).max(120),
+        descriptionEn: z.string().trim().max(300).default(''),
+        descriptionAr: z.string().trim().max(300).default(''),
+        basePricePiastres: posInt,
+        station: z.enum(['barista', 'kitchen']),
+        variants: z
+          .array(
+            z.object({
+              nameEn: nonEmptyStr,
+              nameAr: nonEmptyStr,
+              priceDeltaPiastres: z.number().int(),
+              isDefault: z.boolean().default(false),
+            })
+          )
+          .default([]),
+        modifiers: z
+          .array(
+            z.object({
+              nameEn: nonEmptyStr,
+              nameAr: nonEmptyStr,
+              pricePiastres: nonNegInt,
+            })
+          )
+          .default([]),
+      })
+    )
+    .default([]),
+  recipes: z
+    .array(
+      z.object({
+        productSku: nonEmptyStr,
+        variantNameEn: z.string().trim().nullable().optional(),
+        lines: z
+          .array(
+            z.object({
+              ingredientNameEn: nonEmptyStr,
+              quantity: z.number().positive(),
+              unit: z.enum(['g', 'kg', 'ml', 'l', 'pcs']).optional(),
+            })
+          )
+          .min(1),
+      })
+    )
+    .default([]),
+  suppliers: z
+    .array(
+      z.object({
+        name: nonEmptyStr,
+        phone: z.string().trim().max(40).default(''),
+        email: z.string().trim().max(120).default(''),
+        notes: z.string().trim().max(300).default(''),
+      })
+    )
+    .default([]),
+  tables: z
+    .array(
+      z.object({
+        name: nonEmptyStr,
+        zone: z.string().trim().min(1).max(60),
+        capacity: posInt.max(30),
+      })
+    )
+    .default([]),
+  sampleCustomers: z
+    .array(
+      z.object({
+        fullName: z.string().trim().min(2).max(120),
+        phone: z.string().trim().min(6).max(30),
+        preferences: z.string().trim().max(300).default('[Sample Customer]'),
+      })
+    )
+    .default([]),
+  options: z
+    .object({
+      includeTables: z.boolean().default(true),
+      populateSuggestedOpeningStock: z.boolean().default(false),
+      includeSampleCustomers: z.boolean().default(false),
+    })
+    .default({
+      includeTables: true,
+      populateSuggestedOpeningStock: false,
+      includeSampleCustomers: false,
+    }),
+});
+

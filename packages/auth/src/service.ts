@@ -534,10 +534,12 @@ export function verifySessionToken(db: SqliteDatabase, token: string | null | un
   if (!token) return null;
   const tokenHash = hashSessionToken(token);
   const nowIso = new Date().toISOString();
+  const requireApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true';
 
   const row = db
     .prepare(
-      `SELECT e.* FROM sessions s
+      `SELECT e.*, d.is_approved as device_approved, d.ip_address as device_ip
+       FROM sessions s
        JOIN employees e ON e.id = s.employee_id
        LEFT JOIN devices d ON d.id = s.device_id
        WHERE s.token_hash = ?
@@ -546,9 +548,16 @@ export function verifySessionToken(db: SqliteDatabase, token: string | null | un
          AND e.is_active = 1
          AND (d.id IS NULL OR d.is_active = 1)`
     )
-    .get(tokenHash, nowIso) as EmployeeRow | undefined;
+    .get(tokenHash, nowIso) as (EmployeeRow & { device_approved?: number | null; device_ip?: string | null }) | undefined;
 
   if (!row) return null;
+  if (requireApproval && row.device_approved === 0) {
+    const devIp = row.device_ip || '';
+    const isLoopback = devIp === '' || devIp === 'local' || devIp === '127.0.0.1' || devIp === '::1';
+    if (!isLoopback) {
+      return null;
+    }
+  }
   return mapEmployee(row);
 }
 

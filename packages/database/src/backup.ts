@@ -15,7 +15,12 @@ export interface BackupMetadata {
 }
 
 export function resolveBackupDir(customDir?: string): string {
-  const configured = customDir || process.env.MOMENTO_BACKUP_DIR || './data/backups';
+  const envDir = process.env.MOMENTO_BACKUP_DIR?.trim();
+  const validEnvDir =
+    envDir && !/^\d+$/.test(envDir) && (envDir.includes('/') || envDir.includes('\\') || envDir.length >= 3)
+      ? envDir
+      : undefined;
+  const configured = customDir || validEnvDir || './data/backups';
   return path.isAbsolute(configured)
     ? configured
     : path.resolve(process.cwd(), configured);

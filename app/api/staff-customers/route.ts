@@ -4,6 +4,7 @@ import {
   clockAttendance,
   createCustomer,
   createEmployee,
+  deleteSampleCustomer,
   listStaffAndCustomers,
   toggleEmployeeActive,
 } from '@momento/core';
@@ -34,6 +35,11 @@ export async function POST(req: NextRequest) {
       const { db, actor } = requireApiAuth(req, 'customers:manage');
       const parsed = createCustomerSchema.parse(body);
       return NextResponse.json(createCustomer(db, actor, parsed), { status: 201 });
+    }
+
+    if (action === 'delete_sample_customer') {
+      const { db, actor } = requireApiAuth(req, 'customers:manage');
+      return NextResponse.json(deleteSampleCustomer(db, actor, String(body.customerId || '')));
     }
 
     const { db, actor } = requireApiAuth(req, 'staff:manage');

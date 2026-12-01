@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Database, Printer, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Coffee, Database, Printer, RefreshCw, ShieldCheck, Upload } from 'lucide-react';
 import { formatCairoDateTime, type Locale, type OrganizationBranchSettings } from '@momento/domain';
 import { apiClient } from './api-client';
 
@@ -39,6 +39,15 @@ export function AdminWorkspace({
 
   const [form, setForm] = useState<Partial<OrganizationBranchSettings>>({});
   const [msg, setMsg] = useState<string | null>(null);
+  const [importIncludeTables, setImportIncludeTables] = useState(true);
+  const [importOpeningStock, setImportOpeningStock] = useState(false);
+  const [importSampleCustomers, setImportSampleCustomers] = useState(false);
+  const [importingCatalogue, setImportingCatalogue] = useState(false);
+  const [lastImportSummary, setLastImportSummary] = useState<{
+    imported: Record<string, number>;
+    skippedDuplicates: Record<string, number>;
+    actualStockInitialized: boolean;
+  } | null>(null);
 
   const load = async () => {
     const res = await apiClient.request<NonNullable<typeof state>>('/api/admin');
@@ -126,6 +135,37 @@ export function AdminWorkspace({
       setMsg(action === 'approve_device' ? `Device ${deviceId} approved for LAN access.` : `Device ${deviceId} revoked and disconnected.`);
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Device update failed');
+    }
+  };
+
+  const handleImportStarterCatalogue = async () => {
+    setImportingCatalogue(true);
+    try {
+      const res = await apiClient.request<{
+        imported: Record<string, number>;
+        skippedDuplicates: Record<string, number>;
+        actualStockInitialized: boolean;
+      }>('/api/catalogue/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          useStarter: true,
+          options: {
+            includeTables: importIncludeTables,
+            populateSuggestedOpeningStock: importOpeningStock,
+            includeSampleCustomers: importSampleCustomers,
+          },
+        }),
+      });
+      setLastImportSummary(res);
+      await load();
+      await onRefreshGlobal();
+      setMsg(
+        `Starter Egyptian Café catalogue processed: ${res.imported.categories} categories, ${res.imported.products} products, ${res.imported.ingredients} ingredients, ${res.imported.recipes} recipes imported (${res.skippedDuplicates.products} duplicate SKUs preserved).`
+      );
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Catalogue import failed');
+    } finally {
+      setImportingCatalogue(false);
     }
   };
 
@@ -274,6 +314,67 @@ export function AdminWorkspace({
           Printer Hardware Status: {state.printerStatus.details}
         </div>
       </form>
+
+      {/* Starter Egyptian Café Catalogue Importer */}
+      <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold flex items-center gap-2">
+            <Coffee className="w-4 h-4" />
+            <span>Egyptian Café Starter Catalogue & Inventory Import</span>
+          </h3>
+          <span className="text-[11px] text-stone-500">
+            Idempotent & branch-scoped · Preserves existing edits & tax rates · Editable in Inventory & Menu
+          </span>
+        </div>
+        <p className="text-xs text-stone-600 dark:text-stone-400">
+          Populate this branch with 6 bilingual café categories, 42 EGP menu items with sizes and modifiers, barista/kitchen recipes, 29 ingredients with suggested unit costs, 5 Egyptian suppliers, and seating zones. Existing items and tax settings are never overwritten.
+        </p>
+        <div className="flex flex-wrap gap-4 text-xs">
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={importIncludeTables}
+              onChange={(e) => setImportIncludeTables(e.target.checked)}
+            />
+            <span>Include Tables & Seating Areas (12 tables)</span>
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={importOpeningStock}
+              onChange={(e) => setImportOpeningStock(e.target.checked)}
+            />
+            <span>Initialize Suggested Opening Stock (leave unchecked to keep actual stock at 0)</span>
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={importSampleCustomers}
+              onChange={(e) => setImportSampleCustomers(e.target.checked)}
+            />
+            <span>Include Removable [Sample] Customers (3)</span>
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            disabled={importingCatalogue}
+            onClick={handleImportStarterCatalogue}
+            className="min-h-[40px] px-4 rounded-xl bg-amber-800 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>{importingCatalogue ? 'Importing Starter Catalogue...' : 'Import Egyptian Café Starter Catalogue'}</span>
+          </button>
+          {lastImportSummary && (
+            <div className="text-[11px] font-mono text-stone-600 dark:text-stone-400">
+              Imported: {lastImportSummary.imported.categories} cat · {lastImportSummary.imported.products} prod ·{' '}
+              {lastImportSummary.imported.ingredients} ing · {lastImportSummary.imported.recipes} rec ·{' '}
+              {lastImportSummary.imported.suppliers} sup · {lastImportSummary.imported.tables} tbl ·{' '}
+              Stock initialized: {lastImportSummary.actualStockInitialized ? 'Suggested Par' : '0 (Physical Count Pending)'}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* LAN Networking & Registered Devices */}
       {state.network && (

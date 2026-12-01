@@ -7,7 +7,13 @@ export type SqliteDatabase = DatabaseSync;
 const dbCache = new Map<string, DatabaseSync>();
 
 export function resolveDbPath(customPath?: string): string {
-  const configured = customPath || process.env.MOMENTO_DB_PATH || './data/momento.sqlite';
+  const envPath = process.env.MOMENTO_DB_PATH?.trim();
+  const validEnvPath =
+    envPath &&
+    (envPath.includes('/') || envPath.includes('\\') || /\.(sqlite|sqlite3|db)$/i.test(envPath))
+      ? envPath
+      : undefined;
+  const configured = customPath || validEnvPath || './data/momento.sqlite';
   return path.isAbsolute(configured)
     ? configured
     : path.resolve(process.cwd(), configured);

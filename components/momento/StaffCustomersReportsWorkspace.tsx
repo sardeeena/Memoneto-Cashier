@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Download, Printer } from 'lucide-react';
+import { Download, Printer, Trash2 } from 'lucide-react';
 import {
   formatCairoDateTime,
   formatPiastres,
@@ -124,6 +124,19 @@ export function StaffCustomersWorkspace({
       setMsg('Customer profile saved.');
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Failed');
+    }
+  };
+
+  const handleDeleteSampleCustomer = async (customerId: string, fullName: string) => {
+    try {
+      await apiClient.request('/api/staff-customers', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'delete_sample_customer', customerId }),
+      });
+      await load();
+      setMsg(`Removed customer record: ${fullName}`);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Cannot remove customer with order history');
     }
   };
 
@@ -317,19 +330,43 @@ export function StaffCustomersWorkspace({
                 <th className="py-2 text-start">Phone</th>
                 <th className="py-2 text-end">Points</th>
                 <th className="py-2 text-end">Total Spent</th>
+                <th className="py-2 text-end">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-              {data.customers.map((c) => (
-                <tr key={String(c.id)}>
-                  <td className="py-2 font-medium">{String(c.full_name)}</td>
-                  <td className="py-2 font-mono">{String(c.phone)}</td>
-                  <td className="py-2 text-end font-mono tabular-nums">{String(c.loyalty_points)}</td>
-                  <td className="py-2 text-end font-mono tabular-nums">
-                    {formatPiastres(Number(c.total_spent_piastres), locale)}
-                  </td>
-                </tr>
-              ))}
+              {data.customers.map((c) => {
+                const isSample =
+                  String(c.full_name).includes('[Sample]') || String(c.preferences || '').includes('[Sample');
+                const canDelete = Number(c.total_spent_piastres) === 0;
+                return (
+                  <tr key={String(c.id)}>
+                    <td className="py-2">
+                      <div className="font-medium">{String(c.full_name)}</div>
+                      {Boolean(c.preferences) && (
+                        <div className="text-[11px] text-stone-500 truncate max-w-[200px]">{String(c.preferences)}</div>
+                      )}
+                    </td>
+                    <td className="py-2 font-mono">{String(c.phone)}</td>
+                    <td className="py-2 text-end font-mono tabular-nums">{String(c.loyalty_points)}</td>
+                    <td className="py-2 text-end font-mono tabular-nums">
+                      {formatPiastres(Number(c.total_spent_piastres), locale)}
+                    </td>
+                    <td className="py-2 text-end">
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSampleCustomer(String(c.id), String(c.full_name))}
+                          title={isSample ? 'Remove sample customer' : 'Remove unused customer'}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-300 text-red-700 dark:border-red-900 dark:text-red-400 text-[11px]"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

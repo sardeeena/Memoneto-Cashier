@@ -8,7 +8,13 @@ import {
   verifyAndRestoreBackup,
 } from '@momento/database';
 import { approveLanDevice, listBranchDevices, revokeLanDevice } from '@momento/auth';
-import { getBranchSettings, updateBranchSettings } from '@momento/core';
+import {
+  getBranchSettings,
+  getEgyptianCafeStarterCatalogue,
+  importCatalogueBundle,
+  type CatalogueBundleInput,
+  updateBranchSettings,
+} from '@momento/core';
 import { updateSettingsSchema } from '@momento/validation';
 import { createPrinterAdapter, enqueueAndDispatchPrintJob } from '@momento/printing';
 import { getSyncSummary, processOutboxBatch, retryDeadLetterEvent, SupabaseCloudSyncTransport } from '@momento/sync';
@@ -149,6 +155,13 @@ export async function POST(req: NextRequest) {
         newSecret: String(body.newSecret || ''),
       });
       return NextResponse.json({ rotated });
+    }
+
+    if (action === 'import_starter_catalogue') {
+      const { db, actor } = requireApiAuth(req, 'admin:settings');
+      const opts = (body.options || {}) as Partial<CatalogueBundleInput['options']>;
+      const bundle = getEgyptianCafeStarterCatalogue(opts);
+      return NextResponse.json(importCatalogueBundle(db, actor, bundle));
     }
 
     if (action === 'dev_seed') {

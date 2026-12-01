@@ -6,3 +6,4 @@ export * from './cash';
 export * from './inventory';
 export * from './purchasing';
 export * from './staff-customers';
+export * from './catalogue-import';

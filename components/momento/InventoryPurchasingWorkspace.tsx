@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Check, Pencil, X } from 'lucide-react';
 import {
   formatCairoDateTime,
   formatPiastres,
@@ -60,6 +60,19 @@ export function InventoryWorkspace({
   const [recProdId, setRecProdId] = useState('');
   const [recIngId, setRecIngId] = useState('');
   const [recQty, setRecQty] = useState('18');
+
+  // Inline Ingredient edit
+  const [editIngId, setEditIngId] = useState<string | null>(null);
+  const [editIngMin, setEditIngMin] = useState('0');
+  const [editIngCostEgp, setEditIngCostEgp] = useState('0');
+
+  // Inline Product edit
+  const [editProdId, setEditProdId] = useState<string | null>(null);
+  const [editProdEn, setEditProdEn] = useState('');
+  const [editProdAr, setEditProdAr] = useState('');
+  const [editProdPriceEgp, setEditProdPriceEgp] = useState('0');
+  const [editProdStation, setEditProdStation] = useState<'barista' | 'kitchen'>('barista');
+  const [editProdActive, setEditProdActive] = useState(true);
 
   const load = async () => {
     const res = await apiClient.request<{
@@ -193,6 +206,48 @@ export function InventoryWorkspace({
       setMsg('Product recipe saved.');
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Failed');
+    }
+  };
+
+  const handleSaveIngredientEdit = async (id: string) => {
+    try {
+      await apiClient.request('/api/inventory', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_ingredient',
+          id,
+          minimumLevelQty: Number(editIngMin),
+          costPerUnitPiastres: parseEgpToPiastres(editIngCostEgp),
+        }),
+      });
+      setEditIngId(null);
+      await load();
+      setMsg('Ingredient unit cost and minimum level updated.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Failed to update ingredient');
+    }
+  };
+
+  const handleSaveProductEdit = async (id: string) => {
+    try {
+      await apiClient.request('/api/inventory', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_product',
+          id,
+          nameEn: editProdEn,
+          nameAr: editProdAr,
+          basePricePiastres: parseEgpToPiastres(editProdPriceEgp),
+          station: editProdStation,
+          isActive: editProdActive,
+        }),
+      });
+      setEditProdId(null);
+      await load();
+      await onRefreshGlobal();
+      setMsg('Product updated.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Failed to update product');
     }
   };
 
@@ -494,37 +549,233 @@ export function InventoryWorkspace({
 
       {/* Theoretical vs Physical Stock Table */}
       <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 overflow-x-auto">
-        <h3 className="text-sm font-bold mb-3">Ingredients Stock (Theoretical vs Physical)</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h3 className="text-sm font-bold">Ingredients Stock (Actual On-Hand vs Suggested Min Level)</h3>
+          <span className="text-[11px] text-stone-500">
+            Actual stock defaults to 0 until physical stock count or purchase receiving.
+          </span>
+        </div>
         <table className="w-full text-xs">
           <thead>
             <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500">
               <th className="py-2 text-start">Ingredient</th>
               <th className="py-2 text-start">Unit</th>
-              <th className="py-2 text-end">Theoretical</th>
-              <th className="py-2 text-end">Physical</th>
+              <th className="py-2 text-end">Theoretical Stock</th>
+              <th className="py-2 text-end">Actual Physical Stock</th>
               <th className="py-2 text-end">Discrepancy</th>
-              <th className="py-2 text-end">Min Level</th>
-              <th className="py-2 text-end">Unit Cost</th>
+              <th className="py-2 text-end">Suggested Min Level</th>
+              <th className="py-2 text-end">Suggested Unit Cost</th>
+              <th className="py-2 text-end">Edit</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
             {inventory.ingredients.map((i) => {
+              const id = String(i.id);
               const theo = Number(i.theoretical_qty);
               const phys = Number(i.physical_qty);
               const diff = phys - theo;
               const low = phys <= Number(i.minimum_level_qty);
+              const isEditing = editIngId === id;
               return (
-                <tr key={String(i.id)}>
-                  <td className="py-2 font-medium">{String(i.name_en)}</td>
+                <tr key={id}>
+                  <td className="py-2">
+                    <div className="font-medium">{String(i.name_en)}</div>
+                    <div className="text-[11px] text-stone-500">{String(i.name_ar)}</div>
+                  </td>
                   <td className="py-2">{String(i.unit)}</td>
                   <td className="py-2 text-end font-mono tabular-nums">{theo}</td>
                   <td className={`py-2 text-end font-mono tabular-nums ${low ? 'text-red-600 font-bold' : ''}`}>
                     {phys}
                   </td>
                   <td className="py-2 text-end font-mono tabular-nums">{diff}</td>
-                  <td className="py-2 text-end font-mono tabular-nums">{String(i.minimum_level_qty)}</td>
                   <td className="py-2 text-end font-mono tabular-nums">
-                    {formatPiastres(Number(i.cost_per_unit_piastres), locale)}
+                    {isEditing ? (
+                      <input
+                        type="number"
+                        step="any"
+                        value={editIngMin}
+                        onChange={(e) => setEditIngMin(e.target.value)}
+                        className="w-20 px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-end font-mono"
+                      />
+                    ) : (
+                      String(i.minimum_level_qty)
+                    )}
+                  </td>
+                  <td className="py-2 text-end font-mono tabular-nums">
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        value={editIngCostEgp}
+                        onChange={(e) => setEditIngCostEgp(e.target.value)}
+                        className="w-20 px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-end font-mono"
+                      />
+                    ) : (
+                      formatPiastres(Number(i.cost_per_unit_piastres), locale)
+                    )}
+                  </td>
+                  <td className="py-2 text-end">
+                    {isEditing ? (
+                      <div className="inline-flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveIngredientEdit(id)}
+                          className="p-1 rounded bg-emerald-700 text-white"
+                          title="Save"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditIngId(null)}
+                          className="p-1 rounded border border-stone-300 dark:border-stone-700"
+                          title="Cancel"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditIngId(id);
+                          setEditIngMin(String(i.minimum_level_qty));
+                          setEditIngCostEgp((Number(i.cost_per_unit_piastres) / 100).toFixed(2));
+                        }}
+                        className="p-1 rounded border border-stone-300 dark:border-stone-700"
+                        title="Edit ingredient baseline"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Editable Menu Catalogue Table */}
+      <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 overflow-x-auto">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h3 className="text-sm font-bold">Menu Catalogue ({menu.products.length} products)</h3>
+          <span className="text-[11px] text-stone-500">Edit product names, EGP prices, preparation stations, or availability.</span>
+        </div>
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500">
+              <th className="py-2 text-start">SKU</th>
+              <th className="py-2 text-start">Name (EN)</th>
+              <th className="py-2 text-start">Name (AR)</th>
+              <th className="py-2 text-start">Station</th>
+              <th className="py-2 text-end">Base Price (EGP)</th>
+              <th className="py-2 text-center">Active</th>
+              <th className="py-2 text-end">Edit</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
+            {menu.products.map((p) => {
+              const isEditing = editProdId === p.id;
+              return (
+                <tr key={p.id}>
+                  <td className="py-2 font-mono text-stone-500">{p.sku}</td>
+                  <td className="py-2">
+                    {isEditing ? (
+                      <input
+                        value={editProdEn}
+                        onChange={(e) => setEditProdEn(e.target.value)}
+                        className="w-full px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+                      />
+                    ) : (
+                      <span className="font-medium">{p.nameEn}</span>
+                    )}
+                  </td>
+                  <td className="py-2">
+                    {isEditing ? (
+                      <input
+                        value={editProdAr}
+                        onChange={(e) => setEditProdAr(e.target.value)}
+                        className="w-full px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+                      />
+                    ) : (
+                      p.nameAr
+                    )}
+                  </td>
+                  <td className="py-2 capitalize">
+                    {isEditing ? (
+                      <select
+                        value={editProdStation}
+                        onChange={(e) => setEditProdStation(e.target.value as 'barista' | 'kitchen')}
+                        className="px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+                      >
+                        <option value="barista">Barista</option>
+                        <option value="kitchen">Kitchen</option>
+                      </select>
+                    ) : (
+                      p.station
+                    )}
+                  </td>
+                  <td className="py-2 text-end font-mono tabular-nums">
+                    {isEditing ? (
+                      <input
+                        value={editProdPriceEgp}
+                        onChange={(e) => setEditProdPriceEgp(e.target.value)}
+                        className="w-20 px-2 py-1 rounded border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-end font-mono"
+                      />
+                    ) : (
+                      formatPiastres(p.basePricePiastres, locale)
+                    )}
+                  </td>
+                  <td className="py-2 text-center">
+                    {isEditing ? (
+                      <input
+                        type="checkbox"
+                        checked={editProdActive}
+                        onChange={(e) => setEditProdActive(e.target.checked)}
+                      />
+                    ) : p.isActive ? (
+                      'Yes'
+                    ) : (
+                      'Hidden'
+                    )}
+                  </td>
+                  <td className="py-2 text-end">
+                    {isEditing ? (
+                      <div className="inline-flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveProductEdit(p.id)}
+                          className="p-1 rounded bg-emerald-700 text-white"
+                          title="Save"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditProdId(null)}
+                          className="p-1 rounded border border-stone-300 dark:border-stone-700"
+                          title="Cancel"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditProdId(p.id);
+                          setEditProdEn(p.nameEn);
+                          setEditProdAr(p.nameAr);
+                          setEditProdPriceEgp((p.basePricePiastres / 100).toFixed(2));
+                          setEditProdStation(p.station);
+                          setEditProdActive(p.isActive);
+                        }}
+                        className="p-1 rounded border border-stone-300 dark:border-stone-700"
+                        title="Edit product"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </td>
                 </tr>
               );

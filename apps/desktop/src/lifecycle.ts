@@ -39,9 +39,11 @@ export function ensurePersistentDirectories(paths: PersistentAppPaths): void {
 
 export function redactSensitiveLogLine(raw: string): string {
   return raw
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
+    .replace(/(x-momento-device-token\s*[:=]\s*)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
+    .replace(/(momento-auth\s*,\s*)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]')
     .replace(/("(?:password|pin|overridePin|token|deviceToken|secret|MOMENTO_SESSION_SECRET|MOMENTO_BACKUP_ENCRYPTION_KEY|SUPABASE_SERVICE_ROLE_KEY)"\s*:\s*")([^"]*)(")/gi, '$1[REDACTED]$3')
-    .replace(/((?:password|pin|token|secret|service_role_key)=)([^\s&]+)/gi, '$1[REDACTED]');
+    .replace(/((?:password|pin|token|access_token|deviceToken|secret|service_role_key)=)([^\s&"']+)/gi, '$1[REDACTED]');
 }
 
 export function createRedactedLogger(logFilePath: string) {

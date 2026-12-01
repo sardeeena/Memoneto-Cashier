@@ -47,6 +47,9 @@ import {
   stockCountSchema,
   supplierPaymentSchema,
   supplierReturnSchema,
+  updateCategorySchema,
+  updateIngredientSchema,
+  updateProductSchema,
   updateSettingsSchema,
   upsertRecipeSchema,
   voidOrderSchema,
@@ -66,10 +69,13 @@ import {
   createPurchaseInvoice,
   createSupplier,
   createTable,
+  deleteSampleCustomer,
   getActiveCashShift,
   getBranchSettings,
+  getEgyptianCafeStarterCatalogue,
   getMenuCatalog,
   getOrderDetails,
+  importCatalogueBundle,
   listBranchOrders,
   listCashShifts,
   listInventoryState,
@@ -92,9 +98,13 @@ import {
   toggleEmployeeActive,
   transferTableOrder,
   updateBranchSettings,
+  updateCategory,
+  updateIngredient,
+  updateProduct,
   updateTableAssignment,
   upsertRecipe,
   voidOrder,
+  type CatalogueBundleInput,
 } from '@momento/core';
 import { confirmManualPrint, createPrinterAdapter } from '@momento/printing';
 import { getSyncSummary, processOutboxBatch, retryDeadLetterEvent, SupabaseCloudSyncTransport } from '@momento/sync';
@@ -112,12 +122,13 @@ export interface LocalServerContext {
   app: FastifyInstance;
   db: SqliteDatabase;
   networkConfig: ServerNetworkConfig;
-  broadcast: (event: string, payload: unknown, branchId?: string) => void;
+  broadcast: (event: string, payload: unknown, branchId: string) => void;
 }
 
 interface AuthenticatedWsClient {
   socket: WebSocket;
   employee: AuthEmployee;
+  token: string;
 }
 
 export function buildLocalServer(options?: {
@@ -160,13 +171,27 @@ export function buildLocalServer(options?: {
     return payload;
   });
 
-  const broadcast = (event: string, payload: unknown, branchId?: string) => {
+  const disconnectRevokedWsClients = () => {
+    for (const client of wsClients) {
+      if (client.socket.readyState !== 1) {
+        wsClients.delete(client);
+        continue;
+      }
+      const verified = verifySessionToken(db, client.token);
+      if (!verified) {
+        wsClients.delete(client);
+        client.socket.close(4001, 'SESSION_EXPIRED_OR_REVOKED');
+      }
+    }
+  };
+
+  const broadcast = (event: string, payload: unknown, branchId: string) => {
+    if (!branchId) return;
+    disconnectRevokedWsClients();
     const msg = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
     for (const client of wsClients) {
-      if (client.socket.readyState === 1) {
-        if (!branchId || client.employee.branchId === branchId) {
-          client.socket.send(msg);
-        }
+      if (client.socket.readyState === 1 && client.employee.branchId === branchId) {
+        client.socket.send(msg);
       }
     }
   };
@@ -285,7 +310,10 @@ export function buildLocalServer(options?: {
     const token = req.headers.authorization?.startsWith('Bearer ')
       ? req.headers.authorization.slice(7).trim()
       : '';
-    if (token) revokeSessionToken(db, token);
+    if (token) {
+      revokeSessionToken(db, token);
+      disconnectRevokedWsClients();
+    }
     return { ok: true };
   });
 
@@ -486,16 +514,37 @@ export function buildLocalServer(options?: {
     return reply.status(201).send(createCategory(db, emp, parsed));
   });
 
+  app.post('/api/menu/categories/:id/update', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
+    const { id } = req.params as { id: string };
+    const parsed = updateCategorySchema.parse({ ...((req.body || {}) as Record<string, unknown>), id });
+    return updateCategory(db, emp, parsed);
+  });
+
   app.post('/api/menu/products', async (req, reply) => {
     const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
     const parsed = createProductSchema.parse(req.body);
     return reply.status(201).send(createProduct(db, emp, parsed));
   });
 
+  app.post('/api/menu/products/:id/update', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
+    const { id } = req.params as { id: string };
+    const parsed = updateProductSchema.parse({ ...((req.body || {}) as Record<string, unknown>), id });
+    return updateProduct(db, emp, parsed);
+  });
+
   app.post('/api/inventory/ingredients', async (req, reply) => {
     const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
     const parsed = createIngredientSchema.parse(req.body);
     return reply.status(201).send(createIngredient(db, emp, parsed));
+  });
+
+  app.post('/api/inventory/ingredients/:id/update', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
+    const { id } = req.params as { id: string };
+    const parsed = updateIngredientSchema.parse({ ...((req.body || {}) as Record<string, unknown>), id });
+    return updateIngredient(db, emp, parsed);
   });
 
   app.post('/api/inventory/adjust', async (req) => {
@@ -514,6 +563,42 @@ export function buildLocalServer(options?: {
     const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
     const parsed = upsertRecipeSchema.parse(req.body);
     return upsertRecipe(db, emp, parsed);
+  });
+
+  app.post('/api/catalogue/import', async (req, reply) => {
+    const emp = requireAuth(req.headers.authorization);
+    const body = (req.body || {}) as {
+      useStarter?: boolean;
+      options?: Partial<CatalogueBundleInput['options']>;
+      bundle?: CatalogueBundleInput;
+    };
+    const payload: CatalogueBundleInput =
+      body.bundle && body.useStarter === false
+        ? {
+            ...body.bundle,
+            options: {
+              includeTables: body.options?.includeTables ?? body.bundle.options?.includeTables ?? true,
+              populateSuggestedOpeningStock:
+                body.options?.populateSuggestedOpeningStock ??
+                body.bundle.options?.populateSuggestedOpeningStock ??
+                false,
+              includeSampleCustomers:
+                body.options?.includeSampleCustomers ??
+                body.bundle.options?.includeSampleCustomers ??
+                false,
+            },
+          }
+        : getEgyptianCafeStarterCatalogue(body.options);
+    const result = importCatalogueBundle(db, emp, payload);
+    const totalImported =
+      result.imported.categories +
+      result.imported.ingredients +
+      result.imported.products +
+      result.imported.recipes +
+      result.imported.suppliers +
+      result.imported.tables +
+      result.imported.sampleCustomers;
+    return reply.status(totalImported > 0 ? 201 : 200).send(result);
   });
 
   // Purchasing
@@ -568,7 +653,9 @@ export function buildLocalServer(options?: {
     const emp = requireAuth(req.headers.authorization, 'staff:manage');
     const { id } = req.params as { id: string };
     const body = req.body as { isActive: boolean };
-    return toggleEmployeeActive(db, emp, id, Boolean(body.isActive));
+    const res = toggleEmployeeActive(db, emp, id, Boolean(body.isActive));
+    if (!body.isActive) disconnectRevokedWsClients();
+    return res;
   });
 
   app.post('/api/staff/attendance', async (req) => {
@@ -581,6 +668,12 @@ export function buildLocalServer(options?: {
     const emp = requireAuth(req.headers.authorization, 'customers:manage');
     const parsed = createCustomerSchema.parse(req.body);
     return reply.status(201).send(createCustomer(db, emp, parsed));
+  });
+
+  app.post('/api/customers/:id/delete-sample', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'customers:manage');
+    const { id } = req.params as { id: string };
+    return deleteSampleCustomer(db, emp, id);
   });
 
   // Owner Reporting
@@ -648,7 +741,9 @@ export function buildLocalServer(options?: {
   app.post('/api/admin/devices/:id/revoke', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'admin:settings');
     const { id } = req.params as { id: string };
-    return { devices: revokeLanDevice(db, emp, id) };
+    const devices = revokeLanDevice(db, emp, id);
+    disconnectRevokedWsClients();
+    return { devices };
   });
 
   app.post('/api/admin/sync/run', async (req) => {
@@ -715,8 +810,17 @@ export function buildLocalServer(options?: {
     return seedOptionalDevCafeData(db, emp.organizationId, emp.branchId);
   });
 
+  let wsSweepTimer: ReturnType<typeof setInterval> | null = null;
+
   app.addHook('onReady', async () => {
-    const wss = new WebSocketServer({ server: app.server, path: '/ws' });
+    const wss = new WebSocketServer({
+      server: app.server,
+      path: '/ws',
+      handleProtocols: (protocols) => (protocols.has('momento-auth') ? 'momento-auth' : false),
+    });
+    wsSweepTimer = setInterval(disconnectRevokedWsClients, 30_000);
+    wsSweepTimer.unref?.();
+
     wss.on('connection', (socket, req) => {
       const remoteIp = normalizeIp(req.socket.remoteAddress);
       if (!isClientIpAllowed(remoteIp, networkConfig.mode, networkConfig.allowedSubnets)) {
@@ -724,41 +828,85 @@ export function buildLocalServer(options?: {
         return;
       }
 
-      // Authenticate WebSocket connection via Authorization header, query ?token=, or Sec-WebSocket-Protocol
-      const authHeader = req.headers.authorization;
-      let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-      if (!token && req.url) {
+      // Reject URL query-parameter tokens to prevent token leakage in HTTP/proxy logs
+      if (req.url) {
         try {
           const url = new URL(req.url, 'http://localhost');
-          token = url.searchParams.get('token');
+          if (url.searchParams.has('token') || url.searchParams.has('access_token')) {
+            socket.close(4001, 'TOKEN_IN_QUERY_FORBIDDEN');
+            return;
+          }
         } catch {
-          token = null;
-        }
-      }
-      if (!token && typeof req.headers['sec-websocket-protocol'] === 'string') {
-        const parts = req.headers['sec-websocket-protocol'].split(',').map((s) => s.trim());
-        if (parts.length >= 2 && parts[0] === 'momento-auth') {
-          token = parts[1];
+          socket.close(4001, 'INVALID_URL');
+          return;
         }
       }
 
-      const employee = verifySessionToken(db, token);
-      if (!employee) {
-        socket.close(4001, 'UNAUTHORIZED');
+      const completeWsAuth = (token: string | null) => {
+        const employee = verifySessionToken(db, token);
+        if (!employee || !token) {
+          socket.close(4001, 'UNAUTHORIZED');
+          return false;
+        }
+        const clientEntry: AuthenticatedWsClient = { socket, employee, token };
+        wsClients.add(clientEntry);
+        socket.send(
+          JSON.stringify({
+            event: 'ws:connected',
+            branchId: employee.branchId,
+            timestamp: new Date().toISOString(),
+          })
+        );
+        socket.on('close', () => wsClients.delete(clientEntry));
+        return true;
+      };
+
+      // Authenticate via Authorization header or Sec-WebSocket-Protocol: momento-auth, <token>
+      const authHeader = req.headers.authorization;
+      let headerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+      if (!headerToken && typeof req.headers['sec-websocket-protocol'] === 'string') {
+        const parts = req.headers['sec-websocket-protocol'].split(',').map((s) => s.trim());
+        if (parts.length >= 2 && parts[0] === 'momento-auth') {
+          headerToken = parts[1];
+        }
+      }
+
+      if (headerToken) {
+        completeWsAuth(headerToken);
         return;
       }
 
-      const clientEntry: AuthenticatedWsClient = { socket, employee };
-      wsClients.add(clientEntry);
-      socket.send(
-        JSON.stringify({
-          event: 'ws:connected',
-          branchId: employee.branchId,
-          timestamp: new Date().toISOString(),
-        })
-      );
-      socket.on('close', () => wsClients.delete(clientEntry));
+      // Otherwise require a first-frame JSON auth handshake within 5 seconds
+      const authTimer = setTimeout(() => {
+        socket.close(4001, 'AUTH_TIMEOUT');
+      }, 5000);
+      authTimer.unref?.();
+
+      socket.once('message', (raw) => {
+        clearTimeout(authTimer);
+        try {
+          const msg = JSON.parse(raw.toString('utf8')) as { type?: string; token?: string };
+          if (msg.type === 'auth' && typeof msg.token === 'string') {
+            completeWsAuth(msg.token);
+          } else {
+            socket.close(4001, 'UNAUTHORIZED');
+          }
+        } catch {
+          socket.close(4001, 'UNAUTHORIZED');
+        }
+      });
     });
+  });
+
+  app.addHook('onClose', async () => {
+    if (wsSweepTimer) {
+      clearInterval(wsSweepTimer);
+      wsSweepTimer = null;
+    }
+    for (const client of wsClients) {
+      client.socket.close(1001, 'SERVER_SHUTDOWN');
+    }
+    wsClients.clear();
   });
 
   return { app, db, networkConfig, broadcast };

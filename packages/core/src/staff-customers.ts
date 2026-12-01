@@ -24,9 +24,9 @@ export function listStaffAndCustomers(db: SqliteDatabase, organizationId: string
 
   const customers = db
     .prepare(
-      `SELECT * FROM customers WHERE organization_id = ? ORDER BY full_name ASC LIMIT 100`
+      `SELECT * FROM customers WHERE organization_id = ? AND branch_id = ? ORDER BY full_name ASC LIMIT 200`
     )
-    .all(organizationId);
+    .all(organizationId, branchId);
 
   return { employees, attendance, customers };
 }
@@ -173,4 +173,39 @@ export function createCustomer(
   ).run(id, actor.organizationId, actor.branchId, input.fullName, input.phone, input.preferences, now, now);
 
   return listStaffAndCustomers(db, actor.organizationId, actor.branchId);
+}
+
+export function deleteSampleCustomer(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  customerId: string
+) {
+  return withTransaction(db, () => {
+    const cust = db
+      .prepare('SELECT id, full_name, preferences, total_spent_piastres FROM customers WHERE id = ? AND organization_id = ? AND branch_id = ?')
+      .get(customerId, actor.organizationId, actor.branchId) as
+      | { id: string; full_name: string; preferences: string; total_spent_piastres: number }
+      | undefined;
+    if (!cust) throw new Error('Customer not found in branch');
+
+    const ordCount = (
+      db.prepare('SELECT COUNT(*) as cnt FROM orders WHERE customer_id = ?').get(customerId) as { cnt: number }
+    ).cnt;
+    if (ordCount > 0 || cust.total_spent_piastres > 0) {
+      throw new Error('CUSTOMER_HAS_ORDER_HISTORY');
+    }
+
+    db.prepare('DELETE FROM customers WHERE id = ? AND branch_id = ?').run(customerId, actor.branchId);
+    recordAuditEvent(db, {
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      employeeId: actor.id,
+      action: 'customer.sample_removed',
+      entityType: 'customer',
+      entityId: customerId,
+      details: { fullName: cust.full_name },
+    });
+
+    return listStaffAndCustomers(db, actor.organizationId, actor.branchId);
+  });
 }

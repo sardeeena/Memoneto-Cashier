@@ -84,6 +84,21 @@ export function createCategory(
   return getMenuCatalog(db, actor.branchId);
 }
 
+export function updateCategory(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  input: { id: string; nameEn: string; nameAr: string; sortOrder: number; isActive: boolean }
+) {
+  const res = db
+    .prepare(
+      `UPDATE categories SET name_en = ?, name_ar = ?, sort_order = ?, is_active = ?
+       WHERE id = ? AND branch_id = ? AND organization_id = ?`
+    )
+    .run(input.nameEn, input.nameAr, input.sortOrder, input.isActive ? 1 : 0, input.id, actor.branchId, actor.organizationId);
+  if (res.changes === 0) throw new Error('Category not found in branch');
+  return getMenuCatalog(db, actor.branchId);
+}
+
 export function createProduct(
   db: SqliteDatabase,
   actor: AuthEmployee,
@@ -101,6 +116,11 @@ export function createProduct(
   }
 ) {
   return withTransaction(db, () => {
+    const cat = db
+      .prepare('SELECT id FROM categories WHERE id = ? AND branch_id = ?')
+      .get(input.categoryId, actor.branchId) as { id: string } | undefined;
+    if (!cat) throw new Error('Category not found in branch');
+
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     db.prepare(
@@ -135,6 +155,68 @@ export function createProduct(
          VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
       ).run(crypto.randomUUID(), actor.organizationId, actor.branchId, id, m.nameEn, m.nameAr, m.pricePiastres);
     }
+
+    return getMenuCatalog(db, actor.branchId);
+  });
+}
+
+export function updateProduct(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  input: {
+    id: string;
+    categoryId?: string;
+    nameEn?: string;
+    nameAr?: string;
+    descriptionEn?: string;
+    descriptionAr?: string;
+    basePricePiastres?: number;
+    station?: 'barista' | 'kitchen';
+    isActive?: boolean;
+  }
+) {
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM products WHERE id = ? AND branch_id = ? AND organization_id = ?')
+      .get(input.id, actor.branchId, actor.organizationId) as Record<string, unknown> | undefined;
+    if (!existing) throw new Error('Product not found in branch');
+
+    if (input.categoryId) {
+      const cat = db
+        .prepare('SELECT id FROM categories WHERE id = ? AND branch_id = ?')
+        .get(input.categoryId, actor.branchId) as { id: string } | undefined;
+      if (!cat) throw new Error('Category not found in branch');
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE products
+       SET category_id = ?, name_en = ?, name_ar = ?, description_en = ?, description_ar = ?,
+           base_price_piastres = ?, station = ?, is_active = ?, updated_at = ?
+       WHERE id = ? AND branch_id = ?`
+    ).run(
+      input.categoryId ?? String(existing.category_id),
+      input.nameEn ?? String(existing.name_en),
+      input.nameAr ?? String(existing.name_ar),
+      input.descriptionEn ?? String(existing.description_en || ''),
+      input.descriptionAr ?? String(existing.description_ar || ''),
+      input.basePricePiastres ?? Number(existing.base_price_piastres),
+      input.station ?? String(existing.station),
+      input.isActive === undefined ? Number(existing.is_active) : input.isActive ? 1 : 0,
+      now,
+      input.id,
+      actor.branchId
+    );
+
+    recordAuditEvent(db, {
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      employeeId: actor.id,
+      action: 'menu.product_updated',
+      entityType: 'product',
+      entityId: input.id,
+      details: input,
+    });
 
     return getMenuCatalog(db, actor.branchId);
   });
@@ -254,6 +336,54 @@ export function createIngredient(
         now
       );
     }
+
+    return listInventoryState(db, actor.branchId);
+  });
+}
+
+export function updateIngredient(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  input: {
+    id: string;
+    nameEn?: string;
+    nameAr?: string;
+    minimumLevelQty?: number;
+    costPerUnitPiastres?: number;
+    location?: string;
+  }
+) {
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM ingredients WHERE id = ? AND branch_id = ? AND organization_id = ?')
+      .get(input.id, actor.branchId, actor.organizationId) as Record<string, unknown> | undefined;
+    if (!existing) throw new Error('Ingredient not found in branch');
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE ingredients
+       SET name_en = ?, name_ar = ?, minimum_level_qty = ?, cost_per_unit_piastres = ?, location = ?, updated_at = ?
+       WHERE id = ? AND branch_id = ?`
+    ).run(
+      input.nameEn ?? String(existing.name_en),
+      input.nameAr ?? String(existing.name_ar),
+      input.minimumLevelQty ?? Number(existing.minimum_level_qty),
+      input.costPerUnitPiastres ?? Number(existing.cost_per_unit_piastres),
+      input.location ?? String(existing.location),
+      now,
+      input.id,
+      actor.branchId
+    );
+
+    recordAuditEvent(db, {
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      employeeId: actor.id,
+      action: 'inventory.ingredient_updated',
+      entityType: 'ingredient',
+      entityId: input.id,
+      details: input,
+    });
 
     return listInventoryState(db, actor.branchId);
   });
