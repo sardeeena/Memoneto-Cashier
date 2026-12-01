@@ -13,7 +13,7 @@ export type OrderStatus =
   | 'cancelled'
   | 'refunded';
 
-export type PaymentMethod = 'cash' | 'card' | 'wallet' | 'bank_transfer' | 'loyalty';
+export type PaymentMethod = 'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer' | 'loyalty';
 export type TicketStatus = 'new' | 'preparing' | 'ready' | 'delivered';
 export type TableStatus = 'available' | 'occupied' | 'reserved' | 'bill_requested';
 export type SyncStatus = 'pending' | 'synced' | 'failed' | 'dead_letter';

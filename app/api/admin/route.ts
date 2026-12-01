@@ -1,10 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { handleApiError, requireApiAuth } from '@/lib/server/api-context';
-import { createDatabaseBackup, seedOptionalDevCafeData, verifyAndRestoreBackup } from '@momento/database';
+import {
+  createDatabaseBackup,
+  pruneExpiredBackups,
+  rotateBackupEncryptionKey,
+  seedOptionalDevCafeData,
+  verifyAndRestoreBackup,
+} from '@momento/database';
+import { approveLanDevice, listBranchDevices, revokeLanDevice } from '@momento/auth';
 import { getBranchSettings, updateBranchSettings } from '@momento/core';
 import { updateSettingsSchema } from '@momento/validation';
 import { createPrinterAdapter, enqueueAndDispatchPrintJob } from '@momento/printing';
 import { getSyncSummary, processOutboxBatch, retryDeadLetterEvent, SupabaseCloudSyncTransport } from '@momento/sync';
+import { resolveServerNetworkConfig } from '@/apps/local-server/src/network';
 
 export async function GET(req: NextRequest) {
   try {
@@ -12,6 +20,7 @@ export async function GET(req: NextRequest) {
     const settings = getBranchSettings(db, actor.branchId);
     const adapter = createPrinterAdapter(settings.printerMode, settings.printerTarget);
     const printerStatus = await adapter.detectConnection();
+    const netCfg = resolveServerNetworkConfig();
     const backups = db
       .prepare('SELECT * FROM backup_records WHERE branch_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(actor.branchId);
@@ -28,6 +37,15 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       settings,
       printerStatus,
+      network: {
+        mode: netCfg.mode,
+        bindHost: netCfg.bindHost,
+        port: netCfg.port,
+        allowedSubnets: netCfg.allowedSubnets,
+        requireDeviceApproval: netCfg.requireDeviceApproval,
+        lanUrls: netCfg.lanUrls,
+      },
+      devices: listBranchDevices(db, actor.branchId),
       sync: getSyncSummary(db, actor.branchId),
       backups,
       auditLogs,
@@ -46,6 +64,16 @@ export async function POST(req: NextRequest) {
       const { db, actor } = requireApiAuth(req, 'admin:settings');
       const parsed = updateSettingsSchema.parse(body.settings || body);
       return NextResponse.json({ settings: updateBranchSettings(db, actor, parsed) });
+    }
+
+    if (action === 'approve_device') {
+      const { db, actor } = requireApiAuth(req, 'admin:settings');
+      return NextResponse.json({ devices: approveLanDevice(db, actor, String(body.deviceId)) });
+    }
+
+    if (action === 'revoke_device') {
+      const { db, actor } = requireApiAuth(req, 'admin:settings');
+      return NextResponse.json({ devices: revokeLanDevice(db, actor, String(body.deviceId)) });
     }
 
     if (action === 'test_print') {
@@ -81,13 +109,15 @@ export async function POST(req: NextRequest) {
 
     if (action === 'create_backup') {
       const { db, actor } = requireApiAuth(req, 'admin:backups');
+      const settings = getBranchSettings(db, actor.branchId);
       const backup = await createDatabaseBackup({
         db,
         organizationId: actor.organizationId,
         branchId: actor.branchId,
         backupType: 'manual',
       });
-      return NextResponse.json({ backup });
+      const pruned = pruneExpiredBackups(db, actor.branchId, settings.backupRetentionDays);
+      return NextResponse.json({ backup, pruned });
     }
 
     if (action === 'verify_restore') {
@@ -104,6 +134,21 @@ export async function POST(req: NextRequest) {
         targetDbPath: `${rec.file_path}.verified-restore.sqlite`,
       });
       return NextResponse.json({ verified: res.integrityOk, testedPath: res.restoredTo });
+    }
+
+    if (action === 'rotate_backup_key') {
+      const { db, actor } = requireApiAuth(req, 'admin:backups');
+      const rec = db
+        .prepare('SELECT id FROM backup_records WHERE id = ? AND branch_id = ?')
+        .get(String(body.backupId), actor.branchId) as { id: string } | undefined;
+      if (!rec) return NextResponse.json({ error: 'Backup record not found' }, { status: 404 });
+      const rotated = rotateBackupEncryptionKey({
+        db,
+        backupId: rec.id,
+        oldSecret: String(body.oldSecret || ''),
+        newSecret: String(body.newSecret || ''),
+      });
+      return NextResponse.json({ rotated });
     }
 
     if (action === 'dev_seed') {

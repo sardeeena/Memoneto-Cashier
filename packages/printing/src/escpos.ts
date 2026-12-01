@@ -158,13 +158,21 @@ export function renderKitchenTicketText(input: KitchenTicketInput): string {
   return lines.join('\n');
 }
 
+export function containsArabicText(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
+}
+
 export function buildEscPosPayload(text: string, openCashDrawer = false): Buffer {
   const init = Buffer.from([ESC, 0x40]); // ESC @ Initialize
+  // Select PC864 Arabic codepage (22 = 0x16) when Arabic characters are present; standard PC437 otherwise
+  const codePageCmd = containsArabicText(text)
+    ? Buffer.from([ESC, 0x74, 0x16])
+    : Buffer.from([ESC, 0x74, 0x00]);
   const body = Buffer.from(`${text}\n\n\n`, 'utf8');
   const cut = Buffer.from([GS, 0x56, 0x42, 0x00]); // GS V B 0 Partial cut
   const drawerPulse = openCashDrawer
     ? Buffer.from([ESC, 0x70, 0x00, 0x19, 0xfa]) // ESC p m t1 t2
     : Buffer.alloc(0);
 
-  return Buffer.concat([init, body, cut, drawerPulse]);
+  return Buffer.concat([init, codePageCmd, body, cut, drawerPulse]);
 }

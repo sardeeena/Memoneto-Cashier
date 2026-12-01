@@ -11,7 +11,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "migrate": "tsx packages/database/src/cli-migrate.ts",
+    "recover-owner": "tsx packages/auth/src/cli-recover-owner.ts",
     "local-server": "tsx apps/local-server/src/index.ts",
+    "desktop:typecheck": "tsc -p apps/desktop/tsconfig.json --noEmit",
     "clean": "next clean"
   },
   "dependencies": {

@@ -15,10 +15,21 @@ export function AdminWorkspace({
   const [state, setState] = useState<{
     settings: OrganizationBranchSettings;
     printerStatus: { mode: string; target: string; connected: boolean; hardwareVerified: boolean; details: string };
+    network?: {
+      mode: string;
+      bindHost: string;
+      port: number;
+      allowedSubnets: string[];
+      requireDeviceApproval: boolean;
+      lanUrls: Array<{ interfaceName: string; address: string; url: string }>;
+    };
+    devices?: Array<Record<string, unknown>>;
     sync: {
       cloudConfigured: boolean;
       counts: Record<string, number>;
       deadLetterCount: number;
+      lastSuccessfulSyncAt?: string | null;
+      isStale?: boolean;
       recentEvents: Array<Record<string, unknown>>;
       deadLetters: Array<Record<string, unknown>>;
     };
@@ -102,6 +113,19 @@ export function AdminWorkspace({
       setMsg(`Backup restoration test ${res.verified ? 'PASSED' : 'FAILED'} (${res.testedPath})`);
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Restore verification failed');
+    }
+  };
+
+  const handleDeviceAction = async (action: 'approve_device' | 'revoke_device', deviceId: string) => {
+    try {
+      await apiClient.request('/api/admin', {
+        method: 'POST',
+        body: JSON.stringify({ action, deviceId }),
+      });
+      await load();
+      setMsg(action === 'approve_device' ? `Device ${deviceId} approved for LAN access.` : `Device ${deviceId} revoked and disconnected.`);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Device update failed');
     }
   };
 
@@ -251,6 +275,75 @@ export function AdminWorkspace({
         </div>
       </form>
 
+      {/* LAN Networking & Registered Devices */}
+      {state.network && (
+        <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-bold">Local Server LAN Connectivity & Device Access</h3>
+            <span className="text-xs font-mono text-stone-500">
+              Mode: {state.network.mode.toUpperCase()} · Bind: {state.network.bindHost}:{state.network.port} ·
+              Approval Required: {state.network.requireDeviceApproval ? 'Yes' : 'No'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-stone-50 dark:bg-stone-950 border border-stone-200 dark:border-stone-800 space-y-1">
+              <div className="font-semibold text-stone-700 dark:text-stone-300">Café LAN Server Addresses</div>
+              {state.network.lanUrls.length === 0 ? (
+                <div className="text-stone-500 font-mono">
+                  Localhost-only mode (127.0.0.1:{state.network.port}). Set MOMENTO_NETWORK_MODE=lan to allow tablets/KDS.
+                </div>
+              ) : (
+                state.network.lanUrls.map((u) => (
+                  <div key={u.address} className="font-mono">
+                    {u.url} ({u.interfaceName})
+                  </div>
+                ))
+              )}
+              <div className="text-[11px] text-stone-500 pt-1">
+                Allowed Subnets: {state.network.allowedSubnets.join(', ')}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-stone-50 dark:bg-stone-950 border border-stone-200 dark:border-stone-800 space-y-1">
+              <div className="font-semibold text-stone-700 dark:text-stone-300">Registered Café Terminals ({state.devices?.length || 0})</div>
+              <div className="divide-y divide-stone-200 dark:divide-stone-800 max-h-36 overflow-y-auto">
+                {(state.devices || []).map((dev) => (
+                  <div key={String(dev.id)} className="py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium truncate">
+                        {String(dev.name)} ({String(dev.device_type)})
+                      </div>
+                      <div className="text-[11px] text-stone-500 font-mono">
+                        {String(dev.ip_address || 'local')} · {dev.is_active === 0 ? 'Revoked' : dev.is_approved === 1 ? 'Approved' : 'Pending Approval'}
+                      </div>
+                    </div>
+                    <div className="flex gap-1.5 shrink-0">
+                      {dev.is_approved === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeviceAction('approve_device', String(dev.id))}
+                          className="px-2 py-1 rounded-lg bg-amber-800 text-white text-[11px]"
+                        >
+                          Approve
+                        </button>
+                      )}
+                      {dev.is_active === 1 && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeviceAction('revoke_device', String(dev.id))}
+                          className="px-2 py-1 rounded-lg border border-red-300 text-red-700 dark:border-red-900 dark:text-red-400 text-[11px]"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Offline Sync & Backups */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-5 space-y-3">
@@ -267,10 +360,16 @@ export function AdminWorkspace({
               Sync Now
             </button>
           </div>
-          <div className="text-xs text-stone-500">
-            Cloud Transport: {state.sync.cloudConfigured ? 'Supabase Configured' : 'Offline-Only (Local SQLite Authoritative)'} · Pending:{' '}
-            {state.sync.counts.pending || 0} · Synced: {state.sync.counts.synced || 0} · Dead Letters:{' '}
-            {state.sync.deadLetterCount}
+          <div className="text-xs text-stone-500 space-y-1">
+            <div>
+              Cloud Transport: {state.sync.cloudConfigured ? 'Supabase Configured' : 'Offline-Only (Local SQLite Authoritative)'} · Pending:{' '}
+              {state.sync.counts.pending || 0} · Synced: {state.sync.counts.synced || 0} · Dead Letters:{' '}
+              {state.sync.deadLetterCount}
+            </div>
+            <div>
+              Last Successful Sync: {state.sync.lastSuccessfulSyncAt ? formatCairoDateTime(state.sync.lastSuccessfulSyncAt, locale) : 'Never synced'}
+              {state.sync.isStale ? ' · STALE (>15m pending)' : ''}
+            </div>
           </div>
           <div className="divide-y divide-stone-100 dark:divide-stone-800 max-h-56 overflow-y-auto text-xs">
             {state.sync.recentEvents.map((ev) => (

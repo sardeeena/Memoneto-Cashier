@@ -91,6 +91,23 @@ export function toggleEmployeeActive(
     if (employeeId === actor.id && !isActive) {
       throw new Error('Cannot disable your own active owner/admin account');
     }
+
+    const target = db
+      .prepare('SELECT id, branch_id, role_code FROM employees WHERE id = ? AND organization_id = ?')
+      .get(employeeId, actor.organizationId) as
+      | { id: string; branch_id: string; role_code: string }
+      | undefined;
+
+    if (!target) {
+      throw new Error('Employee not found');
+    }
+    if (actor.role !== 'owner' && actor.role !== 'administrator' && target.branch_id !== actor.branchId) {
+      throw new Error('FORBIDDEN_CROSS_BRANCH');
+    }
+    if (target.role_code === 'owner' && actor.role !== 'owner') {
+      throw new Error('CANNOT_MODIFY_OWNER_ACCOUNT');
+    }
+
     const now = new Date().toISOString();
     db.prepare('UPDATE employees SET is_active = ?, updated_at = ? WHERE id = ? AND organization_id = ?').run(
       isActive ? 1 : 0,
@@ -107,7 +124,7 @@ export function toggleEmployeeActive(
     }
     recordAuditEvent(db, {
       organizationId: actor.organizationId,
-      branchId: actor.branchId,
+      branchId: target.branch_id,
       employeeId: actor.id,
       action: isActive ? 'staff.enabled' : 'staff.disabled',
       entityType: 'employee',

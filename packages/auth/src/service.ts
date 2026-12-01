@@ -25,6 +25,22 @@ interface EmployeeRow {
   locked_until: string | null;
 }
 
+interface DeviceRow {
+  id: string;
+  organization_id: string;
+  branch_id: string;
+  name: string;
+  device_type: string;
+  device_token_hash: string;
+  is_approved: number;
+  approved_by_employee_id: string | null;
+  approved_at: string | null;
+  ip_address: string;
+  registered_at: string;
+  last_seen_at: string;
+  is_active: number;
+}
+
 export function isSystemInitialized(db: SqliteDatabase): boolean {
   const row = db.prepare('SELECT COUNT(*) as cnt FROM organizations').get() as { cnt: number };
   return row.cnt > 0;
@@ -73,74 +89,101 @@ export function bootstrapOwnerAccount(
     pin: string;
   }
 ): { organizationId: string; branchId: string; employee: AuthEmployee; token: string } {
-  return withTransaction(db, () => {
-    const existing = db.prepare('SELECT COUNT(*) as cnt FROM organizations').get() as { cnt: number };
-    if (existing.cnt > 0) {
-      throw new Error('SYSTEM_ALREADY_INITIALIZED');
-    }
+  try {
+    return withTransaction(db, () => {
+      const guardRow = db.prepare('SELECT id FROM setup_guard WHERE id = 1').get() as { id: number } | undefined;
+      const existing = db.prepare('SELECT COUNT(*) as cnt FROM organizations').get() as { cnt: number };
+      if (guardRow || existing.cnt > 0) {
+        throw new Error('SYSTEM_ALREADY_INITIALIZED');
+      }
 
-    const now = new Date().toISOString();
-    const orgId = crypto.randomUUID();
-    const branchId = crypto.randomUUID();
-    const employeeId = crypto.randomUUID();
-    const deviceId = process.env.MOMENTO_DEVICE_ID || 'pos-cashier-01';
+      const now = new Date().toISOString();
+      const orgId = crypto.randomUUID();
+      const branchId = crypto.randomUUID();
+      const employeeId = crypto.randomUUID();
+      const deviceId = process.env.MOMENTO_DEVICE_ID || 'pos-cashier-01';
 
-    db.prepare(
-      `INSERT INTO organizations (id, name, currency, timezone, created_at) VALUES (?, ?, 'EGP', 'Africa/Cairo', ?)`
-    ).run(orgId, input.organizationName, now);
+      db.prepare(
+        `INSERT INTO organizations (id, name, currency, timezone, created_at) VALUES (?, ?, 'EGP', 'Africa/Cairo', ?)`
+      ).run(orgId, input.organizationName, now);
 
-    db.prepare(
-      `INSERT INTO branches (id, organization_id, name, default_language, receipt_header_en, receipt_header_ar, created_at, updated_at)
-       VALUES (?, ?, ?, 'en', ?, ?, ?, ?)`
-    ).run(branchId, orgId, input.branchName, input.organizationName, input.organizationName, now, now);
+      // Singleton schema lock: guarantees no concurrent process/request can claim a second Owner
+      db.prepare(`INSERT INTO setup_guard (id, organization_id, claimed_at) VALUES (1, ?, ?)`).run(orgId, now);
 
-    db.prepare(
-      `INSERT OR IGNORE INTO devices (id, organization_id, branch_id, name, device_type, last_seen_at, is_active)
-       VALUES (?, ?, ?, 'Primary POS Terminal', 'pos_desktop', ?, 1)`
-    ).run(deviceId, orgId, branchId, now);
+      db.prepare(
+        `INSERT INTO branches (id, organization_id, name, default_language, receipt_header_en, receipt_header_ar, created_at, updated_at)
+         VALUES (?, ?, ?, 'en', ?, ?, ?, ?)`
+      ).run(branchId, orgId, input.branchName, input.organizationName, input.organizationName, now, now);
 
-    const permissions = ROLE_DEFAULT_PERMISSIONS.owner;
-    const passwordHash = hashSecret(input.password);
-    const pinHash = hashSecret(input.pin);
+      db.prepare(
+        `INSERT OR IGNORE INTO devices (id, organization_id, branch_id, name, device_type, is_approved, approved_by_employee_id, approved_at, ip_address, registered_at, last_seen_at, is_active)
+         VALUES (?, ?, ?, 'Primary POS Terminal', 'pos_desktop', 1, NULL, ?, '127.0.0.1', ?, ?, 1)`
+      ).run(deviceId, orgId, branchId, now, now, now);
 
-    db.prepare(
-      `INSERT INTO employees (id, organization_id, branch_id, username, full_name, role_code, password_hash, pin_hash, permissions_json, base_salary_piastres, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'owner', ?, ?, ?, 0, 1, ?, ?)`
-    ).run(employeeId, orgId, branchId, input.username, input.ownerFullName, passwordHash, pinHash, JSON.stringify(permissions), now, now);
+      const permissions = ROLE_DEFAULT_PERMISSIONS.owner;
+      const passwordHash = hashSecret(input.password);
+      const pinHash = hashSecret(input.pin);
 
-    const token = generateSessionToken();
-    const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
-    db.prepare(
-      `INSERT INTO sessions (id, organization_id, branch_id, employee_id, device_id, token_hash, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(crypto.randomUUID(), orgId, branchId, employeeId, deviceId, hashSessionToken(token), now, expiresAt);
+      db.prepare(
+        `INSERT INTO employees (id, organization_id, branch_id, username, full_name, role_code, password_hash, pin_hash, permissions_json, base_salary_piastres, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'owner', ?, ?, ?, 0, 1, ?, ?)`
+      ).run(
+        employeeId,
+        orgId,
+        branchId,
+        input.username,
+        input.ownerFullName,
+        passwordHash,
+        pinHash,
+        JSON.stringify(permissions),
+        now,
+        now
+      );
 
-    recordAuditEvent(db, {
-      organizationId: orgId,
-      branchId,
-      employeeId,
-      action: 'system.owner_claimed',
-      entityType: 'employee',
-      entityId: employeeId,
-      details: { username: input.username, organizationName: input.organizationName, branchName: input.branchName },
-    });
+      const token = generateSessionToken();
+      const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      db.prepare(
+        `INSERT INTO sessions (id, organization_id, branch_id, employee_id, device_id, token_hash, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(crypto.randomUUID(), orgId, branchId, employeeId, deviceId, hashSessionToken(token), now, expiresAt);
 
-    return {
-      organizationId: orgId,
-      branchId,
-      token,
-      employee: {
-        id: employeeId,
+      recordAuditEvent(db, {
         organizationId: orgId,
         branchId,
-        username: input.username,
-        fullName: input.ownerFullName,
-        role: 'owner',
-        permissions,
-        isActive: true,
-      },
-    };
-  });
+        employeeId,
+        action: 'system.owner_claimed',
+        entityType: 'employee',
+        entityId: employeeId,
+        details: { username: input.username, organizationName: input.organizationName, branchName: input.branchName },
+      });
+
+      return {
+        organizationId: orgId,
+        branchId,
+        token,
+        employee: {
+          id: employeeId,
+          organizationId: orgId,
+          branchId,
+          username: input.username,
+          fullName: input.ownerFullName,
+          role: 'owner',
+          permissions,
+          isActive: true,
+        },
+      };
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      msg.includes('SYSTEM_ALREADY_INITIALIZED') ||
+      msg.includes('UNIQUE constraint failed: setup_guard') ||
+      msg.includes('cannot start a transaction within a transaction')
+    ) {
+      throw new Error('SYSTEM_ALREADY_INITIALIZED');
+    }
+    throw err;
+  }
 }
 
 function mapEmployee(row: EmployeeRow): AuthEmployee {
@@ -156,15 +199,192 @@ function mapEmployee(row: EmployeeRow): AuthEmployee {
   };
 }
 
+export function registerLanDevice(
+  db: SqliteDatabase,
+  input: {
+    deviceId: string;
+    name: string;
+    deviceType: 'pos_desktop' | 'pos_tablet' | 'kds_screen' | 'waiter_tablet' | 'manager_web';
+    ipAddress?: string;
+    branchId?: string;
+    autoApprove?: boolean;
+  }
+): { deviceId: string; deviceToken: string; isApproved: boolean; branchId: string } {
+  const branch = input.branchId
+    ? (db.prepare('SELECT id, organization_id FROM branches WHERE id = ?').get(input.branchId) as
+        | { id: string; organization_id: string }
+        | undefined)
+    : (db.prepare('SELECT id, organization_id FROM branches ORDER BY created_at ASC LIMIT 1').get() as
+        | { id: string; organization_id: string }
+        | undefined);
+
+  if (!branch) {
+    throw new Error('SYSTEM_NOT_INITIALIZED');
+  }
+
+  const now = new Date().toISOString();
+  const rawToken = generateSessionToken();
+  const tokenHash = hashSessionToken(rawToken);
+  const existing = db.prepare('SELECT * FROM devices WHERE id = ?').get(input.deviceId) as DeviceRow | undefined;
+
+  if (existing) {
+    if (existing.is_active === 0) {
+      throw new Error('DEVICE_REVOKED');
+    }
+    db.prepare(
+      `UPDATE devices SET name = ?, device_type = ?, device_token_hash = ?, ip_address = ?, last_seen_at = ? WHERE id = ?`
+    ).run(input.name, input.deviceType, tokenHash, input.ipAddress ?? '', now, input.deviceId);
+    return {
+      deviceId: input.deviceId,
+      deviceToken: rawToken,
+      isApproved: existing.is_approved === 1,
+      branchId: existing.branch_id,
+    };
+  }
+
+  const approved = input.autoApprove ? 1 : 0;
+  db.prepare(
+    `INSERT INTO devices (id, organization_id, branch_id, name, device_type, device_token_hash, is_approved, approved_at, ip_address, registered_at, last_seen_at, is_active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+  ).run(
+    input.deviceId,
+    branch.organization_id,
+    branch.id,
+    input.name,
+    input.deviceType,
+    tokenHash,
+    approved,
+    approved ? now : null,
+    input.ipAddress ?? '',
+    now,
+    now
+  );
+
+  recordAuditEvent(db, {
+    organizationId: branch.organization_id,
+    branchId: branch.id,
+    employeeId: null,
+    action: 'device.registered',
+    entityType: 'device',
+    entityId: input.deviceId,
+    details: { name: input.name, deviceType: input.deviceType, autoApproved: approved === 1 },
+    ipAddress: input.ipAddress,
+  });
+
+  return {
+    deviceId: input.deviceId,
+    deviceToken: rawToken,
+    isApproved: approved === 1,
+    branchId: branch.id,
+  };
+}
+
+export function listBranchDevices(db: SqliteDatabase, branchId: string) {
+  return db
+    .prepare(
+      `SELECT id, organization_id, branch_id, name, device_type, is_approved, approved_by_employee_id, approved_at, ip_address, registered_at, last_seen_at, is_active
+       FROM devices WHERE branch_id = ? ORDER BY registered_at DESC, last_seen_at DESC`
+    )
+    .all(branchId);
+}
+
+export function approveLanDevice(db: SqliteDatabase, actor: AuthEmployee, deviceId: string) {
+  const dev = db
+    .prepare('SELECT id, branch_id FROM devices WHERE id = ? AND branch_id = ?')
+    .get(deviceId, actor.branchId) as { id: string; branch_id: string } | undefined;
+  if (!dev) throw new Error('Device not found in this branch');
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE devices SET is_approved = 1, is_active = 1, approved_by_employee_id = ?, approved_at = ? WHERE id = ?`
+  ).run(actor.id, now, deviceId);
+
+  recordAuditEvent(db, {
+    organizationId: actor.organizationId,
+    branchId: actor.branchId,
+    employeeId: actor.id,
+    action: 'device.approved',
+    entityType: 'device',
+    entityId: deviceId,
+    details: {},
+  });
+  return listBranchDevices(db, actor.branchId);
+}
+
+export function revokeLanDevice(db: SqliteDatabase, actor: AuthEmployee, deviceId: string) {
+  const dev = db
+    .prepare('SELECT id, branch_id FROM devices WHERE id = ? AND branch_id = ?')
+    .get(deviceId, actor.branchId) as { id: string; branch_id: string } | undefined;
+  if (!dev) throw new Error('Device not found in this branch');
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE devices SET is_approved = 0, is_active = 0 WHERE id = ?`).run(deviceId);
+  db.prepare(`UPDATE sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`).run(now, deviceId);
+
+  recordAuditEvent(db, {
+    organizationId: actor.organizationId,
+    branchId: actor.branchId,
+    employeeId: actor.id,
+    action: 'device.revoked',
+    entityType: 'device',
+    entityId: deviceId,
+    details: {},
+  });
+  return listBranchDevices(db, actor.branchId);
+}
+
+export function validateDeviceAccess(
+  db: SqliteDatabase,
+  params: {
+    deviceId: string;
+    deviceToken?: string | null;
+    isLoopback: boolean;
+    requireApproval: boolean;
+  }
+): { allowed: boolean; reason?: string; branchId?: string } {
+  const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(params.deviceId) as DeviceRow | undefined;
+
+  if (dev && dev.is_active === 0) {
+    return { allowed: false, reason: 'DEVICE_REVOKED' };
+  }
+
+  if (dev && dev.device_token_hash) {
+    if (!params.deviceToken || hashSessionToken(params.deviceToken) !== dev.device_token_hash) {
+      return { allowed: false, reason: 'INVALID_DEVICE_TOKEN' };
+    }
+  }
+
+  if (params.requireApproval && !params.isLoopback) {
+    if (!dev || dev.is_approved !== 1) {
+      return { allowed: false, reason: 'DEVICE_NOT_APPROVED' };
+    }
+  }
+
+  return { allowed: true, branchId: dev?.branch_id };
+}
+
 export function authenticateEmployee(
   db: SqliteDatabase,
   input:
-    | { mode: 'password'; username: string; password: string; deviceId?: string; ipAddress?: string }
-    | { mode: 'pin'; pin: string; deviceId?: string; ipAddress?: string }
+    | { mode: 'password'; username: string; password: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean }
+    | { mode: 'pin'; pin: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean }
 ): { token: string; employee: AuthEmployee } {
   const now = new Date();
   const nowIso = now.toISOString();
-  const deviceId = input.deviceId || process.env.MOMENTO_DEVICE_ID || 'web-client';
+  const ipAddress = input.ipAddress || 'local';
+  const isLoopback =
+    input.isLoopback ??
+    (ipAddress === 'local' || ipAddress === '127.0.0.1' || ipAddress === '::1' || ipAddress === '::ffff:127.0.0.1');
+  const deviceId = input.deviceId || process.env.MOMENTO_DEVICE_ID || (isLoopback ? 'pos-cashier-01' : `lan-${ipAddress}`);
+  const requireApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true';
+
+  const deviceCheck = validateDeviceAccess(db, {
+    deviceId,
+    deviceToken: input.deviceToken,
+    isLoopback,
+    requireApproval,
+  });
+  if (!deviceCheck.allowed) {
+    throw new Error(deviceCheck.reason || 'DEVICE_NOT_AUTHORIZED');
+  }
 
   let matchedRow: EmployeeRow | undefined;
 
@@ -199,13 +419,26 @@ export function authenticateEmployee(
         entityType: 'employee',
         entityId: row.id,
         details: { attempts: nextAttempts },
-        ipAddress: input.ipAddress,
+        ipAddress,
       });
       throw new Error('INVALID_CREDENTIALS');
     }
     matchedRow = row;
   } else {
-    const activeRows = db.prepare('SELECT * FROM employees WHERE is_active = 1').all() as EmployeeRow[];
+    const scopeKey = `pin:${deviceId}:${ipAddress}`;
+    const pinRl = db.prepare('SELECT * FROM pin_rate_limits WHERE scope_key = ?').get(scopeKey) as
+      | { scope_key: string; failed_attempts: number; locked_until: string | null }
+      | undefined;
+    if (pinRl?.locked_until && new Date(pinRl.locked_until) > now) {
+      throw new Error('PIN_LOGIN_LOCKED');
+    }
+
+    const activeRows = deviceCheck.branchId
+      ? (db
+          .prepare('SELECT * FROM employees WHERE is_active = 1 AND branch_id = ?')
+          .all(deviceCheck.branchId) as EmployeeRow[])
+      : (db.prepare('SELECT * FROM employees WHERE is_active = 1').all() as EmployeeRow[]);
+
     for (const row of activeRows) {
       if (row.locked_until && new Date(row.locked_until) > now) continue;
       if (verifySecret(input.pin, row.pin_hash)) {
@@ -214,8 +447,33 @@ export function authenticateEmployee(
       }
     }
     if (!matchedRow) {
-      throw new Error('INVALID_CREDENTIALS');
+      const nextAttempts = (pinRl?.failed_attempts || 0) + 1;
+      const lockedUntil = nextAttempts >= 5 ? new Date(now.getTime() + 5 * 60_000).toISOString() : null;
+      db.prepare(
+        `INSERT INTO pin_rate_limits (scope_key, failed_attempts, locked_until, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope_key) DO UPDATE SET failed_attempts = excluded.failed_attempts, locked_until = excluded.locked_until, updated_at = excluded.updated_at`
+      ).run(scopeKey, nextAttempts, lockedUntil, nowIso);
+
+      const firstBranch = db.prepare('SELECT id, organization_id FROM branches LIMIT 1').get() as
+        | { id: string; organization_id: string }
+        | undefined;
+      if (firstBranch) {
+        recordAuditEvent(db, {
+          organizationId: firstBranch.organization_id,
+          branchId: deviceCheck.branchId || firstBranch.id,
+          employeeId: null,
+          action: 'auth.failed_pin',
+          entityType: 'device',
+          entityId: deviceId,
+          details: { attempts: nextAttempts, locked: Boolean(lockedUntil) },
+          ipAddress,
+        });
+      }
+      throw new Error(lockedUntil ? 'PIN_LOGIN_LOCKED' : 'INVALID_CREDENTIALS');
     }
+
+    db.prepare('DELETE FROM pin_rate_limits WHERE scope_key = ?').run(scopeKey);
   }
 
   db.prepare('UPDATE employees SET failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?').run(
@@ -227,11 +485,22 @@ export function authenticateEmployee(
   const expiresAt = new Date(now.getTime() + 12 * 3600 * 1000).toISOString();
 
   db.prepare(
-    `INSERT OR IGNORE INTO devices (id, organization_id, branch_id, name, device_type, last_seen_at, is_active)
-     VALUES (?, ?, ?, ?, 'pos_client', ?, 1)`
-  ).run(deviceId, matchedRow.organization_id, matchedRow.branch_id, deviceId, nowIso);
+    `INSERT OR IGNORE INTO devices (id, organization_id, branch_id, name, device_type, is_approved, approved_at, ip_address, registered_at, last_seen_at, is_active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+  ).run(
+    deviceId,
+    matchedRow.organization_id,
+    matchedRow.branch_id,
+    deviceId,
+    isLoopback ? 'pos_desktop' : 'pos_client',
+    isLoopback || !requireApproval ? 1 : 0,
+    isLoopback || !requireApproval ? nowIso : null,
+    ipAddress,
+    nowIso,
+    nowIso
+  );
 
-  db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(nowIso, deviceId);
+  db.prepare('UPDATE devices SET last_seen_at = ?, ip_address = ? WHERE id = ?').run(nowIso, ipAddress, deviceId);
 
   db.prepare(
     `INSERT INTO sessions (id, organization_id, branch_id, employee_id, device_id, token_hash, created_at, expires_at)
@@ -255,7 +524,7 @@ export function authenticateEmployee(
     entityType: 'session',
     entityId: deviceId,
     details: { mode: input.mode },
-    ipAddress: input.ipAddress,
+    ipAddress,
   });
 
   return { token, employee: mapEmployee(matchedRow) };
@@ -270,7 +539,12 @@ export function verifySessionToken(db: SqliteDatabase, token: string | null | un
     .prepare(
       `SELECT e.* FROM sessions s
        JOIN employees e ON e.id = s.employee_id
-       WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND e.is_active = 1`
+       LEFT JOIN devices d ON d.id = s.device_id
+       WHERE s.token_hash = ?
+         AND s.revoked_at IS NULL
+         AND s.expires_at > ?
+         AND e.is_active = 1
+         AND (d.id IS NULL OR d.is_active = 1)`
     )
     .get(tokenHash, nowIso) as EmployeeRow | undefined;
 
@@ -290,11 +564,21 @@ export function verifyOverridePin(
   db: SqliteDatabase,
   organizationId: string,
   pin: string,
-  requiredPermission: Permission
+  requiredPermission: Permission,
+  branchId?: string
 ): AuthEmployee {
-  const rows = db
-    .prepare('SELECT * FROM employees WHERE organization_id = ? AND is_active = 1')
-    .all(organizationId) as EmployeeRow[];
+  // Branch managers may only override within their own branch; owners/administrators may override org-wide
+  const rows = branchId
+    ? (db
+        .prepare(
+          `SELECT * FROM employees
+           WHERE organization_id = ? AND is_active = 1
+             AND (branch_id = ? OR role_code IN ('owner', 'administrator'))`
+        )
+        .all(organizationId, branchId) as EmployeeRow[])
+    : (db
+        .prepare('SELECT * FROM employees WHERE organization_id = ? AND is_active = 1')
+        .all(organizationId) as EmployeeRow[]);
 
   for (const row of rows) {
     if (verifySecret(pin, row.pin_hash)) {
@@ -306,4 +590,60 @@ export function verifyOverridePin(
     }
   }
   throw new Error('INVALID_OVERRIDE_PIN');
+}
+
+export function recoverOwnerCredentials(
+  db: SqliteDatabase,
+  input: {
+    username: string;
+    newPassword: string;
+    newPin?: string;
+    operatorLabel?: string;
+  }
+): { employeeId: string; username: string; sessionsRevoked: number } {
+  return withTransaction(db, () => {
+    const owner = db
+      .prepare(`SELECT * FROM employees WHERE username = ? AND role_code = 'owner'`)
+      .get(input.username) as EmployeeRow | undefined;
+
+    if (!owner) {
+      throw new Error('OWNER_ACCOUNT_NOT_FOUND');
+    }
+    if (input.newPassword.length < 8) {
+      throw new Error('PASSWORD_TOO_SHORT');
+    }
+    if (input.newPin && !/^\d{4,6}$/.test(input.newPin)) {
+      throw new Error('INVALID_PIN_FORMAT');
+    }
+
+    const now = new Date().toISOString();
+    const passwordHash = hashSecret(input.newPassword);
+    const pinHash = input.newPin ? hashSecret(input.newPin) : owner.pin_hash;
+
+    db.prepare(
+      `UPDATE employees
+       SET password_hash = ?, pin_hash = ?, is_active = 1, failed_attempts = 0, locked_until = NULL, updated_at = ?
+       WHERE id = ?`
+    ).run(passwordHash, pinHash, now, owner.id);
+
+    const revoked = db
+      .prepare(`UPDATE sessions SET revoked_at = ? WHERE employee_id = ? AND revoked_at IS NULL`)
+      .run(now, owner.id);
+
+    recordAuditEvent(db, {
+      organizationId: owner.organization_id,
+      branchId: owner.branch_id,
+      employeeId: owner.id,
+      action: 'auth.owner_recovered_offline',
+      entityType: 'employee',
+      entityId: owner.id,
+      details: { username: owner.username, operator: input.operatorLabel || 'local-cli', pinUpdated: Boolean(input.newPin) },
+    });
+
+    return {
+      employeeId: owner.id,
+      username: owner.username,
+      sessionsRevoked: revoked.changes,
+    };
+  });
 }

@@ -37,6 +37,7 @@ export function MomentoShell() {
   const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
   const [activeShift, setActiveShift] = useState<{ shift: Record<string, unknown> } | null>(null);
   const [syncPendingCount, setSyncPendingCount] = useState(0);
+  const [syncIsStale, setSyncIsStale] = useState(false);
 
   const t = getDict(locale);
 
@@ -72,7 +73,7 @@ export function MomentoShell() {
         tables: Array<Record<string, unknown>>;
         customers: Array<Record<string, unknown>>;
         activeShift: { shift: Record<string, unknown> } | null;
-        sync: { counts: Record<string, number> };
+        sync: { counts: Record<string, number>; isStale?: boolean };
       }>('/api/pos/bootstrap');
       setSettings(boot.settings);
       setCategories(boot.menu.categories);
@@ -82,6 +83,7 @@ export function MomentoShell() {
       setCustomers(boot.customers);
       setActiveShift(boot.activeShift);
       setSyncPendingCount((boot.sync.counts.pending || 0) + (boot.sync.counts.failed || 0));
+      setSyncIsStale(Boolean(boot.sync.isStale));
     } else {
       const me = await apiClient.request<{ settings: OrganizationBranchSettings }>('/api/auth/me');
       setSettings(me.settings);
@@ -178,6 +180,7 @@ export function MomentoShell() {
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden xl:inline text-xs text-stone-500 dark:text-stone-400 whitespace-nowrap">
             {employee.fullName} · {employee.role} · Sync Q: {syncPendingCount}
+            {syncIsStale ? ' (Stale)' : ''}
           </span>
           <button
             type="button"

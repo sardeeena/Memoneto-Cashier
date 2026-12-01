@@ -44,6 +44,19 @@ export function handleApiError(err: unknown): NextResponse {
     return NextResponse.json({ error: err.message }, { status: err.status });
   }
   const msg = err instanceof Error ? err.message : 'Unexpected server error';
-  const status = msg === 'UNAUTHORIZED' ? 401 : msg === 'FORBIDDEN' ? 403 : 400;
+  const status =
+    msg === 'UNAUTHORIZED' || msg === 'INVALID_CREDENTIALS'
+      ? 401
+      : msg === 'FORBIDDEN' ||
+        msg === 'DEVICE_NOT_APPROVED' ||
+        msg === 'DEVICE_REVOKED' ||
+        msg === 'FORBIDDEN_CROSS_BRANCH' ||
+        msg === 'CANNOT_MODIFY_OWNER_ACCOUNT'
+      ? 403
+      : msg === 'SYSTEM_ALREADY_INITIALIZED'
+      ? 409
+      : msg === 'PIN_LOGIN_LOCKED' || msg === 'ACCOUNT_LOCKED'
+      ? 429
+      : 400;
   return NextResponse.json({ error: msg }, { status });
 }

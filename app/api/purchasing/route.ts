@@ -6,11 +6,13 @@ import {
   listPurchasingState,
   receivePurchaseInvoiceStock,
   recordSupplierPayment,
+  recordSupplierReturn,
 } from '@momento/core';
 import {
   createPurchaseInvoiceSchema,
   createSupplierSchema,
   supplierPaymentSchema,
+  supplierReturnSchema,
 } from '@momento/validation';
 
 export async function GET(req: NextRequest) {
@@ -42,6 +44,10 @@ export async function POST(req: NextRequest) {
     if (action === 'pay_supplier') {
       const parsed = supplierPaymentSchema.parse(body);
       return NextResponse.json(recordSupplierPayment(db, actor, parsed));
+    }
+    if (action === 'supplier_return') {
+      const parsed = supplierReturnSchema.parse(body);
+      return NextResponse.json(recordSupplierReturn(db, actor, parsed));
     }
 
     return NextResponse.json({ error: `Unsupported purchasing action: ${action}` }, { status: 400 });

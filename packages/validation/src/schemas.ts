@@ -56,7 +56,7 @@ export const createOrderSchema = z.object({
 });
 
 export const paymentLineSchema = z.object({
-  method: z.enum(['cash', 'card', 'wallet', 'bank_transfer', 'loyalty']),
+  method: z.enum(['cash', 'card', 'meeza', 'wallet', 'bank_transfer', 'loyalty']),
   amountPiastres: posInt,
   tenderedPiastres: nonNegInt.optional(),
   reference: z.string().trim().max(120).optional(),
@@ -70,6 +70,11 @@ export const payOrderSchema = z.object({
   overridePin: z.string().regex(/^\d{4,6}$/).optional(),
 });
 
+export const addOrderItemsSchema = z.object({
+  items: z.array(orderItemInputSchema).min(1),
+  sendToKitchen: z.boolean().default(true),
+});
+
 export const voidOrderSchema = z.object({
   reason: z.string().trim().min(3).max(300),
   overridePin: z.string().regex(/^\d{4,6}$/),
@@ -78,7 +83,7 @@ export const voidOrderSchema = z.object({
 export const refundOrderSchema = z.object({
   idempotencyKey: nonEmptyStr,
   amountPiastres: posInt,
-  method: z.enum(['cash', 'card', 'wallet', 'bank_transfer']),
+  method: z.enum(['cash', 'card', 'meeza', 'wallet', 'bank_transfer']),
   reason: z.string().trim().min(3).max(300),
   restoreStock: z.boolean().default(false),
   overridePin: z.string().regex(/^\d{4,6}$/),
@@ -168,8 +173,22 @@ export const upsertRecipeSchema = z.object({
     z.object({
       ingredientId: nonEmptyStr,
       quantity: z.number().positive(),
+      unit: z.enum(['g', 'kg', 'ml', 'l', 'pcs']).optional(),
     })
   ),
+});
+
+export const stockCountSchema = z.object({
+  notes: z.string().trim().max(300).default(''),
+  overridePin: z.string().regex(/^\d{4,6}$/),
+  lines: z
+    .array(
+      z.object({
+        ingredientId: nonEmptyStr,
+        countedQty: z.number().min(0),
+      })
+    )
+    .min(1),
 });
 
 export const createSupplierSchema = z.object({
@@ -191,6 +210,7 @@ export const createPurchaseInvoiceSchema = z.object({
       z.object({
         ingredientId: nonEmptyStr,
         quantity: z.number().positive(),
+        unit: z.enum(['g', 'kg', 'ml', 'l', 'pcs']).optional(),
         unitCostPiastres: posInt,
         batchCode: z.string().trim().optional(),
         expiresAt: z.string().trim().optional(),
@@ -202,8 +222,30 @@ export const createPurchaseInvoiceSchema = z.object({
 export const supplierPaymentSchema = z.object({
   invoiceId: nonEmptyStr,
   amountPiastres: posInt,
-  method: z.enum(['cash', 'bank_transfer', 'card']),
+  method: z.enum(['cash', 'bank_transfer', 'card', 'meeza']),
   notes: z.string().trim().max(200).default(''),
+});
+
+export const supplierReturnSchema = z.object({
+  supplierId: nonEmptyStr,
+  invoiceId: z.string().trim().nullable().optional(),
+  reason: z.string().trim().min(3).max(300),
+  overridePin: z.string().regex(/^\d{4,6}$/),
+  items: z
+    .array(
+      z.object({
+        ingredientId: nonEmptyStr,
+        quantity: z.number().positive(),
+        unitCostPiastres: posInt,
+      })
+    )
+    .min(1),
+});
+
+export const registerDeviceSchema = z.object({
+  deviceId: z.string().trim().min(3).max(80).regex(/^[a-zA-Z0-9_.-]+$/),
+  name: z.string().trim().min(2).max(100),
+  deviceType: z.enum(['pos_desktop', 'pos_tablet', 'kds_screen', 'waiter_tablet', 'manager_web']).default('pos_tablet'),
 });
 
 export const createEmployeeSchema = z.object({

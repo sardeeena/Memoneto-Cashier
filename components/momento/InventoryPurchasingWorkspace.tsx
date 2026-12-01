@@ -571,7 +571,8 @@ export function PurchasingWorkspace({ locale }: { locale: Locale }) {
     suppliers: Array<Record<string, unknown>>;
     invoices: Array<Record<string, unknown>>;
     priceHistory: Array<Record<string, unknown>>;
-  }>({ suppliers: [], invoices: [], priceHistory: [] });
+    returns?: Array<Record<string, unknown>>;
+  }>({ suppliers: [], invoices: [], priceHistory: [], returns: [] });
   const [ingredients, setIngredients] = useState<Array<Record<string, unknown>>>([]);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -584,6 +585,11 @@ export function PurchasingWorkspace({ locale }: { locale: Locale }) {
   const [invCostEgp, setInvCostEgp] = useState('1.40');
   const [invPaidEgp, setInvPaidEgp] = useState('0.00');
   const [receiveNow, setReceiveNow] = useState(true);
+
+  const [retReason, setRetReason] = useState('');
+  const [retPin, setRetPin] = useState('');
+  const [retQty, setRetQty] = useState('100');
+  const [retCostEgp, setRetCostEgp] = useState('1.40');
 
   const load = async () => {
     const [pRes, iRes] = await Promise.all([
@@ -666,6 +672,34 @@ export function PurchasingWorkspace({ locale }: { locale: Locale }) {
     });
     await load();
     setMsg('Supplier payment recorded.');
+  };
+
+  const handleSupplierReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiClient.request('/api/purchasing', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'supplier_return',
+          supplierId: invSupId,
+          reason: retReason,
+          overridePin: retPin,
+          items: [
+            {
+              ingredientId: invIngId,
+              quantity: Number(retQty),
+              unitCostPiastres: parseEgpToPiastres(retCostEgp),
+            },
+          ],
+        }),
+      });
+      setRetReason('');
+      setRetPin('');
+      await load();
+      setMsg('Supplier return recorded and stock/balance adjusted.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Return failed');
+    }
   };
 
   return (
@@ -860,6 +894,79 @@ export function PurchasingWorkspace({ locale }: { locale: Locale }) {
           </tbody>
         </table>
       </div>
+
+      {/* Purchase Returns */}
+      <form
+        onSubmit={handleSupplierReturn}
+        className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-2xl p-4 space-y-3"
+      >
+        <h3 className="text-sm font-bold">Record Supplier Purchase Return</h3>
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-2 text-xs">
+          <select
+            required
+            value={invSupId}
+            onChange={(e) => setInvSupId(e.target.value)}
+            className="min-h-[38px] px-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+          >
+            <option value="">Supplier</option>
+            {data.suppliers.map((s) => (
+              <option key={String(s.id)} value={String(s.id)}>
+                {String(s.name)}
+              </option>
+            ))}
+          </select>
+          <select
+            required
+            value={invIngId}
+            onChange={(e) => setInvIngId(e.target.value)}
+            className="min-h-[38px] px-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+          >
+            <option value="">Ingredient</option>
+            {ingredients.map((i) => (
+              <option key={String(i.id)} value={String(i.id)}>
+                {String(i.name_en)}
+              </option>
+            ))}
+          </select>
+          <input
+            required
+            type="number"
+            step="any"
+            value={retQty}
+            onChange={(e) => setRetQty(e.target.value)}
+            placeholder="Return Qty"
+            className="min-h-[38px] px-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 font-mono"
+          />
+          <input
+            required
+            value={retCostEgp}
+            onChange={(e) => setRetCostEgp(e.target.value)}
+            placeholder="Unit Credit EGP"
+            className="min-h-[38px] px-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 font-mono"
+          />
+          <input
+            required
+            type="password"
+            value={retPin}
+            onChange={(e) => setRetPin(e.target.value)}
+            placeholder="Auth PIN"
+            className="min-h-[38px] px-2 rounded-xl border border-amber-400 bg-amber-50 dark:bg-amber-950/30 font-mono"
+          />
+        </div>
+        <div className="flex gap-2 text-xs">
+          <input
+            required
+            minLength={3}
+            value={retReason}
+            onChange={(e) => setRetReason(e.target.value)}
+            placeholder="Return reason (damaged / expired / wrong delivery)"
+            className="flex-1 min-h-[38px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950"
+          />
+          <button type="submit" className="min-h-[38px] px-4 rounded-xl bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-semibold">
+            Submit Return
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

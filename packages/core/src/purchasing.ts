@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { SqliteDatabase } from '@momento/database';
 import { withTransaction } from '@momento/database';
-import type { AuthEmployee } from '@momento/domain';
-import { recordAuditEvent } from '@momento/auth';
+import { convertIngredientUnit, type AuthEmployee, type IngredientUnit } from '@momento/domain';
+import { recordAuditEvent, verifyOverridePin } from '@momento/auth';
 import { enqueueOutboxEvent } from '@momento/sync';
 
 export function listPurchasingState(db: SqliteDatabase, branchId: string) {
@@ -32,7 +32,17 @@ export function listPurchasingState(db: SqliteDatabase, branchId: string) {
     )
     .all(branchId);
 
-  return { suppliers, invoices, priceHistory };
+  const returns = db
+    .prepare(
+      `SELECT sr.*, s.name as supplier_name
+       FROM supplier_returns sr
+       JOIN suppliers s ON s.id = sr.supplier_id
+       WHERE sr.branch_id = ?
+       ORDER BY sr.created_at DESC LIMIT 40`
+    )
+    .all(branchId);
+
+  return { suppliers, invoices, priceHistory, returns };
 }
 
 export function createSupplier(
@@ -141,6 +151,7 @@ export function createPurchaseInvoice(
     items: Array<{
       ingredientId: string;
       quantity: number;
+      unit?: IngredientUnit;
       unitCostPiastres: number;
       batchCode?: string;
       expiresAt?: string;
@@ -155,10 +166,29 @@ export function createPurchaseInvoice(
       return listPurchasingState(db, actor.branchId);
     }
 
-    const totalPiastres = input.items.reduce(
-      (acc, it) => acc + Math.round(it.quantity * it.unitCostPiastres),
-      0
-    );
+    const sup = db
+      .prepare('SELECT id FROM suppliers WHERE id = ? AND branch_id = ?')
+      .get(input.supplierId, actor.branchId) as { id: string } | undefined;
+    if (!sup) throw new Error('Supplier not found in branch');
+
+    const normalizedItems = input.items.map((item) => {
+      const ing = db
+        .prepare('SELECT id, unit FROM ingredients WHERE id = ? AND branch_id = ?')
+        .get(item.ingredientId, actor.branchId) as { id: string; unit: IngredientUnit } | undefined;
+      if (!ing) throw new Error(`Ingredient not found in branch: ${item.ingredientId}`);
+
+      const lineTotalPiastres = Math.round(item.quantity * item.unitCostPiastres);
+      const baseQty = item.unit ? convertIngredientUnit(item.quantity, item.unit, ing.unit) : item.quantity;
+      const baseUnitCost = Math.max(1, Math.round(lineTotalPiastres / baseQty));
+      return {
+        ...item,
+        baseQty,
+        baseUnitCost,
+        lineTotalPiastres,
+      };
+    });
+
+    const totalPiastres = normalizedItems.reduce((acc, it) => acc + it.lineTotalPiastres, 0);
     const paidPiastres = Math.min(totalPiastres, input.paidPiastres);
     const debtAdded = totalPiastres - paidPiastres;
     const now = new Date().toISOString();
@@ -181,7 +211,7 @@ export function createPurchaseInvoice(
       now
     );
 
-    for (const item of input.items) {
+    for (const item of normalizedItems) {
       db.prepare(
         `INSERT INTO purchase_invoice_items (id, invoice_id, ingredient_id, quantity, unit_cost_piastres, line_total_piastres, batch_code, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -189,9 +219,9 @@ export function createPurchaseInvoice(
         crypto.randomUUID(),
         invoiceId,
         item.ingredientId,
-        item.quantity,
-        item.unitCostPiastres,
-        Math.round(item.quantity * item.unitCostPiastres),
+        item.baseQty,
+        item.baseUnitCost,
+        item.lineTotalPiastres,
         item.batchCode ?? '',
         item.expiresAt ?? null
       );
@@ -257,7 +287,7 @@ export function receivePurchaseInvoiceStock(
 export function recordSupplierPayment(
   db: SqliteDatabase,
   actor: AuthEmployee,
-  input: { invoiceId: string; amountPiastres: number; method: 'cash' | 'bank_transfer' | 'card'; notes: string }
+  input: { invoiceId: string; amountPiastres: number; method: 'cash' | 'bank_transfer' | 'card' | 'meeza'; notes: string }
 ) {
   return withTransaction(db, () => {
     const inv = db
@@ -292,6 +322,109 @@ export function recordSupplierPayment(
       actor.id,
       now
     );
+
+    return listPurchasingState(db, actor.branchId);
+  });
+}
+
+export function recordSupplierReturn(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  input: {
+    supplierId: string;
+    invoiceId?: string | null;
+    reason: string;
+    overridePin: string;
+    items: Array<{ ingredientId: string; quantity: number; unitCostPiastres: number }>;
+  }
+) {
+  return withTransaction(db, () => {
+    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'purchasing:manage', actor.branchId);
+    const sup = db
+      .prepare('SELECT id FROM suppliers WHERE id = ? AND branch_id = ?')
+      .get(input.supplierId, actor.branchId) as { id: string } | undefined;
+    if (!sup) throw new Error('Supplier not found in branch');
+
+    const now = new Date().toISOString();
+    const returnId = crypto.randomUUID();
+    const totalCredit = input.items.reduce((acc, it) => acc + Math.round(it.quantity * it.unitCostPiastres), 0);
+
+    db.prepare(
+      `INSERT INTO supplier_returns (id, organization_id, branch_id, supplier_id, invoice_id, total_credit_piastres, reason, employee_id, authorized_by_employee_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      returnId,
+      actor.organizationId,
+      actor.branchId,
+      input.supplierId,
+      input.invoiceId ?? null,
+      totalCredit,
+      input.reason,
+      actor.id,
+      authorizer.id,
+      now
+    );
+
+    for (const item of input.items) {
+      const ing = db
+        .prepare('SELECT id FROM ingredients WHERE id = ? AND branch_id = ?')
+        .get(item.ingredientId, actor.branchId) as { id: string } | undefined;
+      if (!ing) throw new Error(`Ingredient not found in branch: ${item.ingredientId}`);
+
+      const lineTotal = Math.round(item.quantity * item.unitCostPiastres);
+      db.prepare(
+        `INSERT INTO supplier_return_items (id, return_id, ingredient_id, quantity, unit_cost_piastres, line_total_piastres)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(crypto.randomUUID(), returnId, item.ingredientId, item.quantity, item.unitCostPiastres, lineTotal);
+
+      db.prepare(
+        `UPDATE ingredients SET theoretical_qty = theoretical_qty - ?, physical_qty = physical_qty - ?, updated_at = ?
+         WHERE id = ? AND branch_id = ?`
+      ).run(item.quantity, item.quantity, now, item.ingredientId, actor.branchId);
+
+      db.prepare(
+        `INSERT INTO stock_movements (id, organization_id, branch_id, ingredient_id, movement_type, quantity_delta, unit_cost_piastres, source_type, source_id, reason, location, employee_id, authorized_by_employee_id, created_at)
+         VALUES (?, ?, ?, ?, 'purchase_return', ?, ?, 'supplier_return', ?, ?, 'main_store', ?, ?, ?)`
+      ).run(
+        crypto.randomUUID(),
+        actor.organizationId,
+        actor.branchId,
+        item.ingredientId,
+        -item.quantity,
+        item.unitCostPiastres,
+        returnId,
+        `Returned to supplier: ${input.reason}`,
+        actor.id,
+        authorizer.id,
+        now
+      );
+    }
+
+    db.prepare('UPDATE suppliers SET balance_due_piastres = MAX(0, balance_due_piastres - ?) WHERE id = ?').run(
+      totalCredit,
+      input.supplierId
+    );
+
+    recordAuditEvent(db, {
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      employeeId: actor.id,
+      authorizedByEmployeeId: authorizer.id,
+      action: 'purchasing.supplier_return',
+      entityType: 'supplier_return',
+      entityId: returnId,
+      details: { supplierId: input.supplierId, totalCreditPiastres: totalCredit, reason: input.reason },
+    });
+
+    enqueueOutboxEvent(db, {
+      idempotencyKey: `supplier-return-${returnId}`,
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      aggregateType: 'supplier_return',
+      aggregateId: returnId,
+      eventType: 'purchasing.supplier_return',
+      payload: { returnId, supplierId: input.supplierId, totalCreditPiastres: totalCredit },
+    });
 
     return listPurchasingState(db, actor.branchId);
   });

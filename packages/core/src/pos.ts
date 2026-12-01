@@ -62,17 +62,17 @@ function deductRecipeStockForOrder(
 
   const now = new Date().toISOString();
   for (const item of items) {
-    // Prefer size-specific recipe, fallback to base product recipe
+    // Prefer size-specific recipe, fallback to base product recipe (scoped by branch_id)
     let recipe = item.variant_id
       ? (db
-          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id = ?')
-          .get(item.product_id, item.variant_id) as { id: string } | undefined)
+          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id = ? AND branch_id = ?')
+          .get(item.product_id, item.variant_id, params.branchId) as { id: string } | undefined)
       : undefined;
 
     if (!recipe) {
       recipe = db
-        .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id IS NULL')
-        .get(item.product_id) as { id: string } | undefined;
+        .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id IS NULL AND branch_id = ?')
+        .get(item.product_id, params.branchId) as { id: string } | undefined;
     }
 
     if (!recipe) continue;
@@ -173,7 +173,7 @@ export function createOrder(db: SqliteDatabase, actor: AuthEmployee, input: Crea
       if (!input.overridePin) {
         throw new Error('DISCOUNT_AUTHORIZATION_REQUIRED');
       }
-      verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:discount');
+      verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:discount', actor.branchId);
     }
 
     const settings = getBranchSettings(db, actor.branchId);
@@ -423,6 +423,227 @@ export function createOrder(db: SqliteDatabase, actor: AuthEmployee, input: Crea
   });
 }
 
+export function addItemsToOrder(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  orderId: string,
+  input: {
+    items: CreateOrderInput['items'];
+    sendToKitchen: boolean;
+  }
+) {
+  return withTransaction(db, () => {
+    const order = db
+      .prepare('SELECT * FROM orders WHERE id = ? AND branch_id = ?')
+      .get(orderId, actor.branchId) as
+      | {
+          id: string;
+          order_number: string;
+          order_type: 'dine_in' | 'takeaway' | 'delivery';
+          status: string;
+          table_id: string | null;
+          discount_type: 'none' | 'fixed' | 'percent';
+          discount_value: number;
+          notes: string;
+          paid_piastres: number;
+        }
+      | undefined;
+
+    if (!order) throw new Error('Order not found');
+    if (order.status === 'cancelled' || order.status === 'refunded' || order.status === 'completed') {
+      throw new Error(`Cannot add items to order in status ${order.status}`);
+    }
+
+    const settings = getBranchSettings(db, actor.branchId);
+    const now = new Date().toISOString();
+    const tableRow = order.table_id
+      ? (db.prepare('SELECT name FROM cafe_tables WHERE id = ?').get(order.table_id) as { name: string } | undefined)
+      : undefined;
+
+    const newLines: Array<{
+      productId: string;
+      variantId: string | null;
+      nameEn: string;
+      nameAr: string;
+      variantNameEn: string;
+      variantNameAr: string;
+      modifiersJson: string;
+      modifiersText: string;
+      unitPricePiastres: number;
+      variantDeltaPiastres: number;
+      modifiersTotalPiastres: number;
+      lineDiscountPiastres: number;
+      quantity: number;
+      lineTotalPiastres: number;
+      notes: string;
+      station: 'barista' | 'kitchen';
+    }> = [];
+
+    for (const itemInput of input.items) {
+      const product = db
+        .prepare('SELECT * FROM products WHERE id = ? AND branch_id = ? AND is_active = 1')
+        .get(itemInput.productId, actor.branchId) as
+        | { id: string; name_en: string; name_ar: string; base_price_piastres: number; station: 'barista' | 'kitchen' }
+        | undefined;
+      if (!product) throw new Error(`Product not found or inactive: ${itemInput.productId}`);
+
+      let variantDeltaPiastres = 0;
+      let variantNameEn = '';
+      let variantNameAr = '';
+      const variantId = itemInput.variantId || null;
+      if (variantId) {
+        const variant = db
+          .prepare('SELECT * FROM product_variants WHERE id = ? AND product_id = ?')
+          .get(variantId, product.id) as
+          | { id: string; name_en: string; name_ar: string; price_delta_piastres: number }
+          | undefined;
+        if (!variant) throw new Error(`Invalid variant ${variantId}`);
+        variantDeltaPiastres = variant.price_delta_piastres;
+        variantNameEn = variant.name_en;
+        variantNameAr = variant.name_ar;
+      }
+
+      let modifiersTotalPiastres = 0;
+      const modifierSnapshots: Array<{ id: string; nameEn: string; nameAr: string; pricePiastres: number }> = [];
+      for (const modId of itemInput.modifierIds) {
+        const mod = db
+          .prepare('SELECT * FROM product_modifiers WHERE id = ? AND product_id = ? AND is_active = 1')
+          .get(modId, product.id) as
+          | { id: string; name_en: string; name_ar: string; price_piastres: number }
+          | undefined;
+        if (!mod) throw new Error(`Invalid modifier ${modId}`);
+        modifiersTotalPiastres += mod.price_piastres;
+        modifierSnapshots.push({ id: mod.id, nameEn: mod.name_en, nameAr: mod.name_ar, pricePiastres: mod.price_piastres });
+      }
+
+      const lineTotalPiastres = calculateLineTotalPiastres({
+        unitPricePiastres: product.base_price_piastres,
+        variantDeltaPiastres,
+        modifiersTotalPiastres,
+        quantity: itemInput.quantity,
+        lineDiscountPiastres: itemInput.lineDiscountPiastres ?? 0,
+      });
+
+      newLines.push({
+        productId: product.id,
+        variantId,
+        nameEn: product.name_en,
+        nameAr: product.name_ar,
+        variantNameEn,
+        variantNameAr,
+        modifiersJson: JSON.stringify(modifierSnapshots),
+        modifiersText: modifierSnapshots.map((m) => m.nameEn).join(', '),
+        unitPricePiastres: product.base_price_piastres,
+        variantDeltaPiastres,
+        modifiersTotalPiastres,
+        lineDiscountPiastres: itemInput.lineDiscountPiastres ?? 0,
+        quantity: itemInput.quantity,
+        lineTotalPiastres,
+        notes: itemInput.notes,
+        station: product.station,
+      });
+    }
+
+    const insertItem = db.prepare(
+      `INSERT INTO order_items (
+        id, organization_id, branch_id, order_id, product_id, variant_id,
+        product_name_en_snapshot, product_name_ar_snapshot,
+        variant_name_en_snapshot, variant_name_ar_snapshot, modifiers_json,
+        unit_price_piastres, variant_delta_piastres, modifiers_total_piastres,
+        line_discount_piastres, quantity, line_total_piastres, notes, station, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const line of newLines) {
+      insertItem.run(
+        crypto.randomUUID(),
+        actor.organizationId,
+        actor.branchId,
+        orderId,
+        line.productId,
+        line.variantId,
+        line.nameEn,
+        line.nameAr,
+        line.variantNameEn,
+        line.variantNameAr,
+        line.modifiersJson,
+        line.unitPricePiastres,
+        line.variantDeltaPiastres,
+        line.modifiersTotalPiastres,
+        line.lineDiscountPiastres,
+        line.quantity,
+        line.lineTotalPiastres,
+        line.notes,
+        line.station,
+        now
+      );
+    }
+
+    const allItems = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as Array<{
+      unit_price_piastres: number;
+      variant_delta_piastres: number;
+      modifiers_total_piastres: number;
+      quantity: number;
+      line_discount_piastres: number;
+    }>;
+
+    const totals = calculateOrderTotals(
+      allItems.map((i) => ({
+        unitPricePiastres: i.unit_price_piastres,
+        variantDeltaPiastres: i.variant_delta_piastres,
+        modifiersTotalPiastres: i.modifiers_total_piastres,
+        quantity: i.quantity,
+        lineDiscountPiastres: i.line_discount_piastres,
+      })),
+      {
+        discountType: order.discount_type,
+        discountValue: order.discount_value,
+        serviceChargeBps: order.order_type === 'dine_in' ? settings.serviceChargeBps : 0,
+        taxBps: settings.taxBps,
+        taxInclusive: settings.taxInclusive,
+      }
+    );
+
+    const nextStatus = order.paid_piastres > 0 ? 'partially_paid' : input.sendToKitchen ? 'sent_to_kitchen' : order.status;
+    db.prepare(
+      `UPDATE orders SET subtotal_piastres = ?, discount_piastres = ?, service_charge_piastres = ?, tax_piastres = ?, total_piastres = ?, status = ?, updated_at = ? WHERE id = ?`
+    ).run(
+      totals.subtotalPiastres,
+      totals.discountPiastres,
+      totals.serviceChargePiastres,
+      totals.taxPiastres,
+      totals.totalPiastres,
+      nextStatus,
+      now,
+      orderId
+    );
+
+    if (input.sendToKitchen) {
+      const stations = Array.from(new Set(newLines.map((l) => l.station)));
+      for (const station of stations) {
+        const stationItems = newLines.filter((l) => l.station === station);
+        db.prepare(
+          `INSERT INTO preparation_tickets (id, organization_id, branch_id, order_id, order_number, station, status, items_json, notes, table_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)`
+        ).run(
+          crypto.randomUUID(),
+          actor.organizationId,
+          actor.branchId,
+          orderId,
+          order.order_number,
+          station,
+          JSON.stringify(stationItems),
+          order.notes,
+          tableRow?.name ?? '',
+          now
+        );
+      }
+    }
+
+    return getOrderDetails(db, actor.branchId, orderId)!;
+  });
+}
+
 export async function payOrder(
   db: SqliteDatabase,
   actor: AuthEmployee,
@@ -430,7 +651,7 @@ export async function payOrder(
   input: {
     idempotencyKey: string;
     payments: Array<{
-      method: 'cash' | 'card' | 'wallet' | 'bank_transfer' | 'loyalty';
+      method: 'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer' | 'loyalty';
       amountPiastres: number;
       tenderedPiastres?: number;
       reference?: string;
@@ -486,6 +707,9 @@ export async function payOrder(
     const totalIncoming = input.payments.reduce((acc, p) => acc + p.amountPiastres, 0);
     const remainingDue = order.total_piastres - order.paid_piastres;
     if (totalIncoming <= 0) throw new Error('Payment amount must be positive');
+    if (totalIncoming > remainingDue) {
+      throw new Error(`PAYMENT_EXCEEDS_BALANCE_DUE: Payment (${totalIncoming}) exceeds remaining balance due (${remainingDue})`);
+    }
     if (totalIncoming < remainingDue) {
       if (!input.allowPartial || !settings.allowPartialPayments || !hasPermission(actor.permissions, 'pos:partial_payment')) {
         throw new Error('PARTIAL_PAYMENT_NOT_ALLOWED');
@@ -504,7 +728,7 @@ export async function payOrder(
         if (!order.customer_id) throw new Error('Loyalty redemption requires an associated customer');
         if (!hasPermission(actor.permissions, 'loyalty:redeem')) {
           if (!input.overridePin) throw new Error('LOYALTY_OVERRIDE_REQUIRED');
-          verifyOverridePin(db, actor.organizationId, input.overridePin, 'loyalty:redeem');
+          verifyOverridePin(db, actor.organizationId, input.overridePin, 'loyalty:redeem', actor.branchId);
         }
         const pointsNeeded =
           p.loyaltyPointsRedeemed ?? Math.ceil(p.amountPiastres / settings.loyaltyPointValuePiastres);
@@ -774,7 +998,7 @@ export function voidOrder(
   input: { reason: string; overridePin: string }
 ) {
   return withTransaction(db, () => {
-    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:void');
+    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:void', actor.branchId);
     const order = db
       .prepare('SELECT id, order_number, status, paid_piastres, table_id FROM orders WHERE id = ? AND branch_id = ?')
       .get(orderId, actor.branchId) as
@@ -834,14 +1058,14 @@ export function refundOrder(
   input: {
     idempotencyKey: string;
     amountPiastres: number;
-    method: 'cash' | 'card' | 'wallet' | 'bank_transfer';
+    method: 'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer';
     reason: string;
     restoreStock: boolean;
     overridePin: string;
   }
 ) {
   return withTransaction(db, () => {
-    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:refund');
+    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'pos:refund', actor.branchId);
     const existingRefund = db
       .prepare('SELECT id FROM refunds WHERE idempotency_key = ?')
       .get(input.idempotencyKey) as { id: string } | undefined;

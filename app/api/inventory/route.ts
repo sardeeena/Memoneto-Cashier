@@ -7,6 +7,7 @@ import {
   createProduct,
   getMenuCatalog,
   listInventoryState,
+  recordStockCount,
   upsertRecipe,
 } from '@momento/core';
 import {
@@ -14,6 +15,7 @@ import {
   createIngredientSchema,
   createProductSchema,
   stockAdjustmentSchema,
+  stockCountSchema,
   upsertRecipeSchema,
 } from '@momento/validation';
 
@@ -38,6 +40,11 @@ export async function POST(req: NextRequest) {
       const { db, actor } = requireApiAuth(req, 'inventory:view');
       const parsed = stockAdjustmentSchema.parse(body);
       return NextResponse.json({ inventory: adjustIngredientStock(db, actor, parsed) });
+    }
+    if (action === 'stock_count') {
+      const { db, actor } = requireApiAuth(req, 'inventory:view');
+      const parsed = stockCountSchema.parse(body);
+      return NextResponse.json({ inventory: recordStockCount(db, actor, parsed) });
     }
 
     const { db, actor } = requireApiAuth(req, 'inventory:adjust');

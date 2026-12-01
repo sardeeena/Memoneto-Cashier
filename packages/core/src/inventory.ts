@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { SqliteDatabase } from '@momento/database';
 import { withTransaction } from '@momento/database';
-import type { AuthEmployee, CategoryRecord, ProductRecord } from '@momento/domain';
+import { convertIngredientUnit, type AuthEmployee, type CategoryRecord, type IngredientUnit, type ProductRecord } from '@momento/domain';
 import { recordAuditEvent, verifyOverridePin } from '@momento/auth';
 import { enqueueOutboxEvent } from '@momento/sync';
 
@@ -189,7 +189,17 @@ export function listInventoryState(db: SqliteDatabase, branchId: string) {
     lines: recipeItems.filter((ri) => ri.recipe_id === r.id),
   }));
 
-  return { ingredients, movements, batches, recipes: recipesWithLines };
+  const stockCounts = db
+    .prepare(
+      `SELECT sc.*, e.full_name as counted_by_name
+       FROM stock_counts sc
+       JOIN employees e ON e.id = sc.counted_by_employee_id
+       WHERE sc.branch_id = ?
+       ORDER BY sc.created_at DESC LIMIT 20`
+    )
+    .all(branchId);
+
+  return { ingredients, movements, batches, recipes: recipesWithLines, stockCounts };
 }
 
 export function createIngredient(
@@ -263,7 +273,7 @@ export function adjustIngredientStock(
   }
 ) {
   return withTransaction(db, () => {
-    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'inventory:adjust');
+    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'inventory:adjust', actor.branchId);
     const ing = db
       .prepare('SELECT * FROM ingredients WHERE id = ? AND branch_id = ?')
       .get(input.ingredientId, actor.branchId) as
@@ -336,7 +346,7 @@ export function upsertRecipe(
   input: {
     productId: string;
     variantId?: string | null;
-    lines: Array<{ ingredientId: string; quantity: number }>;
+    lines: Array<{ ingredientId: string; quantity: number; unit?: IngredientUnit }>;
   }
 ) {
   return withTransaction(db, () => {
@@ -345,11 +355,11 @@ export function upsertRecipe(
 
     const existing = variantId
       ? (db
-          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id = ?')
-          .get(input.productId, variantId) as { id: string } | undefined)
+          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id = ? AND branch_id = ?')
+          .get(input.productId, variantId, actor.branchId) as { id: string } | undefined)
       : (db
-          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id IS NULL')
-          .get(input.productId) as { id: string } | undefined);
+          .prepare('SELECT id FROM recipes WHERE product_id = ? AND variant_id IS NULL AND branch_id = ?')
+          .get(input.productId, actor.branchId) as { id: string } | undefined);
 
     const recipeId = existing?.id || crypto.randomUUID();
     if (existing) {
@@ -362,10 +372,102 @@ export function upsertRecipe(
     }
 
     for (const line of input.lines) {
+      const ing = db
+        .prepare('SELECT id, unit FROM ingredients WHERE id = ? AND branch_id = ?')
+        .get(line.ingredientId, actor.branchId) as { id: string; unit: IngredientUnit } | undefined;
+      if (!ing) throw new Error(`Ingredient not found in branch: ${line.ingredientId}`);
+
+      const convertedQty = line.unit ? convertIngredientUnit(line.quantity, line.unit, ing.unit) : line.quantity;
       db.prepare(
         `INSERT INTO recipe_items (id, recipe_id, ingredient_id, quantity) VALUES (?, ?, ?, ?)`
-      ).run(crypto.randomUUID(), recipeId, line.ingredientId, line.quantity);
+      ).run(crypto.randomUUID(), recipeId, line.ingredientId, convertedQty);
     }
+
+    return listInventoryState(db, actor.branchId);
+  });
+}
+
+export function recordStockCount(
+  db: SqliteDatabase,
+  actor: AuthEmployee,
+  input: {
+    notes: string;
+    overridePin: string;
+    lines: Array<{ ingredientId: string; countedQty: number }>;
+  }
+) {
+  return withTransaction(db, () => {
+    const authorizer = verifyOverridePin(db, actor.organizationId, input.overridePin, 'inventory:adjust', actor.branchId);
+    const now = new Date().toISOString();
+    const countId = crypto.randomUUID();
+
+    db.prepare(
+      `INSERT INTO stock_counts (id, organization_id, branch_id, counted_by_employee_id, authorized_by_employee_id, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(countId, actor.organizationId, actor.branchId, actor.id, authorizer.id, input.notes, now);
+
+    for (const line of input.lines) {
+      const ing = db
+        .prepare('SELECT id, theoretical_qty, physical_qty, cost_per_unit_piastres FROM ingredients WHERE id = ? AND branch_id = ?')
+        .get(line.ingredientId, actor.branchId) as
+        | { id: string; theoretical_qty: number; physical_qty: number; cost_per_unit_piastres: number }
+        | undefined;
+      if (!ing) throw new Error(`Ingredient not found: ${line.ingredientId}`);
+
+      const variance = line.countedQty - ing.theoretical_qty;
+      const physDelta = line.countedQty - ing.physical_qty;
+
+      db.prepare(
+        `INSERT INTO stock_count_lines (id, stock_count_id, ingredient_id, theoretical_qty, counted_qty, variance_qty)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(crypto.randomUUID(), countId, ing.id, ing.theoretical_qty, line.countedQty, variance);
+
+      db.prepare('UPDATE ingredients SET physical_qty = ?, updated_at = ? WHERE id = ?').run(
+        line.countedQty,
+        now,
+        ing.id
+      );
+
+      if (physDelta !== 0) {
+        db.prepare(
+          `INSERT INTO stock_movements (id, organization_id, branch_id, ingredient_id, movement_type, quantity_delta, unit_cost_piastres, source_type, source_id, reason, location, employee_id, authorized_by_employee_id, created_at)
+           VALUES (?, ?, ?, ?, 'stock_count_variance', ?, ?, 'stock_count', ?, ?, 'main_store', ?, ?, ?)`
+        ).run(
+          crypto.randomUUID(),
+          actor.organizationId,
+          actor.branchId,
+          ing.id,
+          physDelta,
+          ing.cost_per_unit_piastres,
+          countId,
+          input.notes || `Stock count variance (theoretical ${ing.theoretical_qty}, counted ${line.countedQty})`,
+          actor.id,
+          authorizer.id,
+          now
+        );
+      }
+    }
+
+    recordAuditEvent(db, {
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      employeeId: actor.id,
+      authorizedByEmployeeId: authorizer.id,
+      action: 'inventory.stock_count',
+      entityType: 'stock_count',
+      entityId: countId,
+      details: { lineCount: input.lines.length, notes: input.notes },
+    });
+
+    enqueueOutboxEvent(db, {
+      idempotencyKey: `stock-count-${countId}`,
+      organizationId: actor.organizationId,
+      branchId: actor.branchId,
+      aggregateType: 'stock_count',
+      aggregateId: countId,
+      eventType: 'inventory.stock_count',
+      payload: { countId, lineCount: input.lines.length },
+    });
 
     return listInventoryState(db, actor.branchId);
   });

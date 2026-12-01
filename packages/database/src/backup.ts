@@ -152,3 +152,147 @@ export function verifyAndRestoreBackup(options: {
   fs.renameSync(tempPath, targetPath);
   return { restoredTo: targetPath, integrityOk: true };
 }
+
+export function pruneExpiredBackups(
+  db: DatabaseSync,
+  branchId: string,
+  retentionDays: number
+): { removedCount: number } {
+  const cutoffIso = new Date(Date.now() - Math.max(1, retentionDays) * 86400_000).toISOString();
+  const expired = db
+    .prepare(
+      `SELECT id, file_path FROM backup_records
+       WHERE branch_id = ? AND created_at < ?
+       ORDER BY created_at ASC`
+    )
+    .all(branchId, cutoffIso) as Array<{ id: string; file_path: string }>;
+
+  let removedCount = 0;
+  for (const rec of expired) {
+    try {
+      if (fs.existsSync(rec.file_path)) {
+        fs.unlinkSync(rec.file_path);
+      }
+      db.prepare('DELETE FROM backup_records WHERE id = ?').run(rec.id);
+      removedCount += 1;
+    } catch {
+      // Keep record if file deletion fails
+    }
+  }
+  return { removedCount };
+}
+
+export function rotateBackupEncryptionKey(options: {
+  db: DatabaseSync;
+  backupId: string;
+  oldSecret: string;
+  newSecret: string;
+}): { backupId: string; filePath: string; sha256Checksum: string } {
+  const rec = options.db
+    .prepare('SELECT id, file_path, sha256_checksum, encrypted FROM backup_records WHERE id = ?')
+    .get(options.backupId) as
+    | { id: string; file_path: string; sha256_checksum: string; encrypted: number }
+    | undefined;
+
+  if (!rec) throw new Error('Backup record not found');
+  if (!fs.existsSync(rec.file_path)) throw new Error('Backup file missing on disk');
+
+  const rawBytes = fs.readFileSync(rec.file_path);
+  const actualSha = crypto.createHash('sha256').update(rawBytes).digest('hex');
+  if (actualSha !== rec.sha256_checksum) {
+    throw new Error('Cannot rotate key: backup checksum mismatch');
+  }
+
+  let sqliteBuffer = rawBytes;
+  if (rec.encrypted === 1 || rec.file_path.endsWith('.enc')) {
+    const oldKey = deriveEncryptionKey(options.oldSecret);
+    if (!oldKey) throw new Error('Old encryption secret is required');
+    const iv = rawBytes.subarray(0, 12);
+    const authTag = rawBytes.subarray(12, 28);
+    const ciphertext = rawBytes.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', oldKey, iv);
+    decipher.setAuthTag(authTag);
+    sqliteBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  }
+
+  const newKey = deriveEncryptionKey(options.newSecret);
+  if (!newKey) throw new Error('New encryption secret cannot be empty');
+
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', newKey, iv);
+  const encryptedData = Buffer.concat([cipher.update(sqliteBuffer), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  const envelope = Buffer.concat([iv, authTag, encryptedData]);
+
+  const targetPath = rec.file_path.endsWith('.enc') ? rec.file_path : `${rec.file_path}.enc`;
+  fs.writeFileSync(targetPath, envelope);
+  if (targetPath !== rec.file_path && fs.existsSync(rec.file_path)) {
+    fs.unlinkSync(rec.file_path);
+  }
+
+  const newSha = crypto.createHash('sha256').update(envelope).digest('hex');
+  options.db
+    .prepare('UPDATE backup_records SET file_path = ?, sha256_checksum = ?, size_bytes = ?, encrypted = 1 WHERE id = ?')
+    .run(targetPath, newSha, envelope.length, rec.id);
+
+  return { backupId: rec.id, filePath: targetPath, sha256Checksum: newSha };
+}
+
+export async function uploadEncryptedBackupToSupabase(options: {
+  db: DatabaseSync;
+  backupId: string;
+}): Promise<{ uploaded: boolean; reason?: string }> {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) {
+    return { uploaded: false, reason: 'SUPABASE_NOT_CONFIGURED' };
+  }
+
+  const rec = options.db
+    .prepare('SELECT id, organization_id, branch_id, file_path, sha256_checksum, size_bytes, encrypted, created_at FROM backup_records WHERE id = ?')
+    .get(options.backupId) as
+    | {
+        id: string;
+        organization_id: string;
+        branch_id: string;
+        file_path: string;
+        sha256_checksum: string;
+        size_bytes: number;
+        encrypted: number;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!rec) throw new Error('Backup record not found');
+  if (rec.encrypted !== 1) {
+    throw new Error('Only encrypted backups may be uploaded to cloud storage');
+  }
+
+  const { createClient } = await import('@supabase/supabase-js');
+  const supabase = createClient(url, key, { auth: { persistSession: false } });
+
+  const fileBuf = fs.readFileSync(rec.file_path);
+  const objectKey = `${rec.organization_id}/${rec.branch_id}/${path.basename(rec.file_path)}`;
+  const { error: uploadErr } = await supabase.storage
+    .from('momento-backups')
+    .upload(objectKey, fileBuf, { contentType: 'application/octet-stream', upsert: true });
+
+  if (uploadErr) {
+    return { uploaded: false, reason: uploadErr.message };
+  }
+
+  await supabase.from('cloud_backup_manifests').upsert({
+    id: rec.id,
+    organization_id: rec.organization_id,
+    branch_id: rec.branch_id,
+    backup_type: 'encrypted_snapshot',
+    sha256_checksum: rec.sha256_checksum,
+    size_bytes: rec.size_bytes,
+    encrypted: true,
+    storage_object_path: objectKey,
+    created_at: rec.created_at,
+  });
+
+  options.db.prepare('UPDATE backup_records SET cloud_synced = 1 WHERE id = ?').run(rec.id);
+  return { uploaded: true };
+}

@@ -6,19 +6,26 @@ import {
   runMigrations,
   createDatabaseBackup,
   verifyAndRestoreBackup,
+  pruneExpiredBackups,
+  rotateBackupEncryptionKey,
   seedOptionalDevCafeData,
   type SqliteDatabase,
 } from '@momento/database';
 import {
+  approveLanDevice,
   authenticateEmployee,
   bootstrapOwnerAccount,
   checkRateLimit,
   isSystemInitialized,
+  listBranchDevices,
+  registerLanDevice,
+  revokeLanDevice,
   revokeSessionToken,
   verifySessionToken,
 } from '@momento/auth';
 import { hasPermission, type AuthEmployee, type Permission, type TicketStatus } from '@momento/domain';
 import {
+  addOrderItemsSchema,
   cashMovementSchema,
   closeShiftSchema,
   createCategorySchema,
@@ -35,13 +42,17 @@ import {
   openShiftSchema,
   payOrderSchema,
   refundOrderSchema,
+  registerDeviceSchema,
   stockAdjustmentSchema,
+  stockCountSchema,
   supplierPaymentSchema,
+  supplierReturnSchema,
   updateSettingsSchema,
   upsertRecipeSchema,
   voidOrderSchema,
 } from '@momento/validation';
 import {
+  addItemsToOrder,
   adjustIngredientStock,
   advanceTicketStatus,
   clockAttendance,
@@ -72,7 +83,9 @@ import {
   printKitchenTicketForOrder,
   receivePurchaseInvoiceStock,
   recordCashMovement,
+  recordStockCount,
   recordSupplierPayment,
+  recordSupplierReturn,
   refundOrder,
   reprintOrderReceipt,
   splitOrderItemsToNewBill,
@@ -86,44 +99,74 @@ import {
 import { confirmManualPrint, createPrinterAdapter } from '@momento/printing';
 import { getSyncSummary, processOutboxBatch, retryDeadLetterEvent, SupabaseCloudSyncTransport } from '@momento/sync';
 import { exportOwnerReportCsv, generateOwnerFinancialReport } from '@momento/reporting';
+import {
+  isAllowedLanOrigin,
+  isClientIpAllowed,
+  isLoopbackIp,
+  normalizeIp,
+  resolveServerNetworkConfig,
+  type ServerNetworkConfig,
+} from './network';
 
 export interface LocalServerContext {
   app: FastifyInstance;
   db: SqliteDatabase;
-  broadcast: (event: string, payload: unknown) => void;
+  networkConfig: ServerNetworkConfig;
+  broadcast: (event: string, payload: unknown, branchId?: string) => void;
 }
 
-export function buildLocalServer(options?: { dbPath?: string }): LocalServerContext {
+interface AuthenticatedWsClient {
+  socket: WebSocket;
+  employee: AuthEmployee;
+}
+
+export function buildLocalServer(options?: {
+  dbPath?: string;
+  networkConfig?: ServerNetworkConfig;
+}): LocalServerContext {
   const db = openDatabase(options?.dbPath);
   runMigrations(db);
+  const networkConfig = options?.networkConfig ?? resolveServerNetworkConfig();
 
-  const app = Fastify({ logger: false });
-  const wsClients = new Set<WebSocket>();
+  const app = Fastify({ logger: false, trustProxy: false });
+  const wsClients = new Set<AuthenticatedWsClient>();
 
   app.register(cors, {
     origin: (origin, cb) => {
-      // Allow local LAN origins, localhost, and Electron file/custom origins; block unknown external origins
-      if (
-        !origin ||
-        origin.startsWith('http://localhost') ||
-        origin.startsWith('http://127.0.0.1') ||
-        origin.startsWith('http://192.168.') ||
-        origin.startsWith('http://10.') ||
-        origin.startsWith('app://')
-      ) {
-        cb(null, true);
-      } else {
-        cb(null, false);
-      }
+      cb(null, isAllowedLanOrigin(origin));
     },
     credentials: false,
   });
 
-  const broadcast = (event: string, payload: unknown) => {
+  // Security headers + LAN subnet enforcement + global rate limiting
+  app.addHook('onRequest', async (req, reply) => {
+    const clientIp = normalizeIp(req.ip);
+    if (!isClientIpAllowed(clientIp, networkConfig.mode, networkConfig.allowedSubnets)) {
+      return reply.status(403).send({
+        error: 'UNTRUSTED_NETWORK_SUBNET: Access restricted to authorized café LAN devices.',
+      });
+    }
+    const rl = checkRateLimit(`api:${clientIp}`, 300, 60_000);
+    if (!rl.allowed) {
+      return reply.status(429).send({ error: `Rate limit exceeded. Retry in ${rl.retryAfterSec}s.` });
+    }
+  });
+
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'SAMEORIGIN');
+    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    reply.header('Cache-Control', 'no-store');
+    return payload;
+  });
+
+  const broadcast = (event: string, payload: unknown, branchId?: string) => {
     const msg = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
     for (const client of wsClients) {
-      if (client.readyState === 1) {
-        client.send(msg);
+      if (client.socket.readyState === 1) {
+        if (!branchId || client.employee.branchId === branchId) {
+          client.socket.send(msg);
+        }
       }
     }
   };
@@ -148,8 +191,24 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
   }
 
   app.setErrorHandler((err, _req, reply) => {
-    const statusCode = (err as Error & { statusCode?: number }).statusCode || 400;
-    reply.status(statusCode).send({ error: err instanceof Error ? err.message : 'Request failed' });
+    const msg = err instanceof Error ? err.message : 'Request failed';
+    const explicit = (err as Error & { statusCode?: number }).statusCode;
+    const statusCode =
+      explicit ||
+      (msg === 'UNAUTHORIZED' || msg === 'INVALID_CREDENTIALS'
+        ? 401
+        : msg === 'FORBIDDEN' ||
+          msg === 'DEVICE_NOT_APPROVED' ||
+          msg === 'DEVICE_REVOKED' ||
+          msg === 'FORBIDDEN_CROSS_BRANCH' ||
+          msg === 'CANNOT_MODIFY_OWNER_ACCOUNT'
+        ? 403
+        : msg === 'SYSTEM_ALREADY_INITIALIZED'
+        ? 409
+        : msg === 'PIN_LOGIN_LOCKED' || msg === 'ACCOUNT_LOCKED'
+        ? 429
+        : 400);
+    reply.status(statusCode).send({ error: msg });
   });
 
   // Health & Readiness
@@ -159,10 +218,25 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
       status: 'ok',
       service: 'momento-local-server',
       initialized,
+      networkMode: networkConfig.mode,
+      requireDeviceApproval: networkConfig.requireDeviceApproval,
       timezone: 'Africa/Cairo',
       currency: 'EGP',
       timestamp: new Date().toISOString(),
     };
+  });
+
+  // Device Registration for LAN Terminals
+  app.post('/api/devices/register', async (req, reply) => {
+    const clientIp = normalizeIp(req.ip);
+    const parsed = registerDeviceSchema.parse(req.body);
+    const loopback = isLoopbackIp(clientIp);
+    const res = registerLanDevice(db, {
+      ...parsed,
+      ipAddress: clientIp,
+      autoApprove: loopback,
+    });
+    return reply.status(201).send(res);
   });
 
   // Auth & Setup
@@ -173,17 +247,31 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
   });
 
   app.post('/api/auth/login', async (req, reply) => {
-    const ip = req.ip || 'local';
+    const ip = normalizeIp(req.ip) || '127.0.0.1';
     const rl = checkRateLimit(`login:${ip}`, 30, 60_000);
     if (!rl.allowed) {
       return reply.status(429).send({ error: `Too many login attempts. Retry in ${rl.retryAfterSec}s.` });
     }
     const parsed = loginSchema.parse(req.body);
+    const deviceTokenHeader = req.headers['x-momento-device-token'];
+    const deviceToken = typeof deviceTokenHeader === 'string' ? deviceTokenHeader : undefined;
     try {
-      const res = authenticateEmployee(db, { ...parsed, ipAddress: ip });
+      const res = authenticateEmployee(db, {
+        ...parsed,
+        deviceToken,
+        ipAddress: ip,
+        isLoopback: isLoopbackIp(ip),
+      });
       return reply.send(res);
     } catch (err) {
-      return reply.status(401).send({ error: err instanceof Error ? err.message : 'Authentication failed' });
+      const msg = err instanceof Error ? err.message : 'Authentication failed';
+      const status =
+        msg === 'DEVICE_NOT_APPROVED' || msg === 'DEVICE_REVOKED' || msg === 'INVALID_DEVICE_TOKEN'
+          ? 403
+          : msg === 'PIN_LOGIN_LOCKED' || msg === 'ACCOUNT_LOCKED'
+          ? 429
+          : 401;
+      return reply.status(status).send({ error: msg });
     }
   });
 
@@ -218,7 +306,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const emp = requireAuth(req.headers.authorization, 'pos:order');
     const parsed = createOrderSchema.parse(req.body);
     const details = createOrder(db, emp, parsed);
-    broadcast('order:created', details);
+    broadcast('order:created', details, emp.branchId);
     return reply.status(201).send(details);
   });
 
@@ -227,6 +315,15 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const details = getOrderDetails(db, emp.branchId, id);
     if (!details) throw new Error('Order not found');
+    return details;
+  });
+
+  app.post('/api/pos/orders/:id/items', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'pos:order');
+    const { id } = req.params as { id: string };
+    const parsed = addOrderItemsSchema.parse(req.body);
+    const details = addItemsToOrder(db, emp, id, parsed);
+    broadcast('order:updated', details, emp.branchId);
     return details;
   });
 
@@ -239,7 +336,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
       ...parsed,
       simulatePrinterFailure: Boolean(body.simulatePrinterFailure),
     });
-    broadcast('order:paid', res.orderDetails);
+    broadcast('order:paid', res.orderDetails, emp.branchId);
     return res;
   });
 
@@ -262,7 +359,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const parsed = voidOrderSchema.parse(req.body);
     const res = voidOrder(db, emp, id, parsed);
-    broadcast('order:voided', res);
+    broadcast('order:voided', res, emp.branchId);
     return res;
   });
 
@@ -271,7 +368,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const parsed = refundOrderSchema.parse(req.body);
     const res = refundOrder(db, emp, id, parsed);
-    broadcast('order:refunded', res);
+    broadcast('order:refunded', res, emp.branchId);
     return res;
   });
 
@@ -285,7 +382,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const emp = requireAuth(req.headers.authorization, 'tables:manage');
     const parsed = createTableSchema.parse(req.body);
     const tbl = createTable(db, emp, parsed);
-    broadcast('table:updated', tbl);
+    broadcast('table:updated', tbl, emp.branchId);
     return reply.status(201).send(tbl);
   });
 
@@ -294,7 +391,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const body = req.body as { status?: string; assignedWaiterId?: string | null };
     const tables = updateTableAssignment(db, emp, id, body);
-    broadcast('table:updated', tables);
+    broadcast('table:updated', tables, emp.branchId);
     return { tables };
   });
 
@@ -302,7 +399,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const emp = requireAuth(req.headers.authorization, 'tables:manage');
     const body = req.body as { fromTableId: string; toTableId: string };
     const tables = transferTableOrder(db, emp, body.fromTableId, body.toTableId);
-    broadcast('table:updated', tables);
+    broadcast('table:updated', tables, emp.branchId);
     return { tables };
   });
 
@@ -310,7 +407,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const emp = requireAuth(req.headers.authorization, 'tables:manage');
     const body = req.body as { sourceTableId: string; targetTableId: string };
     const tables = mergeTableOrders(db, emp, body.sourceTableId, body.targetTableId);
-    broadcast('table:updated', tables);
+    broadcast('table:updated', tables, emp.branchId);
     return { tables };
   });
 
@@ -319,7 +416,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const body = req.body as { itemIds: string[] };
     const res = splitOrderItemsToNewBill(db, emp, id, body.itemIds || []);
-    broadcast('order:split', res);
+    broadcast('order:split', res, emp.branchId);
     return res;
   });
 
@@ -335,7 +432,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const { id } = req.params as { id: string };
     const body = req.body as { status: TicketStatus };
     const tickets = advanceTicketStatus(db, emp, id, body.status);
-    broadcast('ticket:updated', tickets);
+    broadcast('ticket:updated', tickets, emp.branchId);
     return { tickets };
   });
 
@@ -407,6 +504,12 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     return adjustIngredientStock(db, emp, parsed);
   });
 
+  app.post('/api/inventory/stock-count', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'inventory:view');
+    const parsed = stockCountSchema.parse(req.body);
+    return recordStockCount(db, emp, parsed);
+  });
+
   app.post('/api/inventory/recipes', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'inventory:adjust');
     const parsed = upsertRecipeSchema.parse(req.body);
@@ -441,6 +544,12 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     const emp = requireAuth(req.headers.authorization, 'purchasing:manage');
     const parsed = supplierPaymentSchema.parse(req.body);
     return recordSupplierPayment(db, emp, parsed);
+  });
+
+  app.post('/api/purchasing/returns', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'purchasing:manage');
+    const parsed = supplierReturnSchema.parse(req.body);
+    return recordSupplierReturn(db, emp, parsed);
   });
 
   // Staff & Customers
@@ -487,7 +596,7 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     return report;
   });
 
-  // Admin, Printer, Sync & Backups
+  // Admin, LAN Devices, Printer, Sync & Backups
   app.get('/api/admin/state', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'admin:settings');
     const settings = getBranchSettings(db, emp.branchId);
@@ -509,6 +618,15 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     return {
       settings,
       printerStatus,
+      network: {
+        mode: networkConfig.mode,
+        bindHost: networkConfig.bindHost,
+        port: networkConfig.port,
+        allowedSubnets: networkConfig.allowedSubnets,
+        requireDeviceApproval: networkConfig.requireDeviceApproval,
+        lanUrls: networkConfig.lanUrls,
+      },
+      devices: listBranchDevices(db, emp.branchId),
       sync: getSyncSummary(db, emp.branchId),
       backups,
       auditLogs,
@@ -521,11 +639,23 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     return { settings: updateBranchSettings(db, emp, parsed) };
   });
 
+  app.post('/api/admin/devices/:id/approve', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'admin:settings');
+    const { id } = req.params as { id: string };
+    return { devices: approveLanDevice(db, emp, id) };
+  });
+
+  app.post('/api/admin/devices/:id/revoke', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'admin:settings');
+    const { id } = req.params as { id: string };
+    return { devices: revokeLanDevice(db, emp, id) };
+  });
+
   app.post('/api/admin/sync/run', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'admin:sync');
     const transport = new SupabaseCloudSyncTransport();
     const result = await processOutboxBatch(db, transport, { branchId: emp.branchId });
-    broadcast('sync:updated', result);
+    broadcast('sync:updated', result, emp.branchId);
     return { result, sync: getSyncSummary(db, emp.branchId) };
   });
 
@@ -538,13 +668,15 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
 
   app.post('/api/admin/backups/create', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'admin:backups');
+    const settings = getBranchSettings(db, emp.branchId);
     const meta = await createDatabaseBackup({
       db,
       organizationId: emp.organizationId,
       branchId: emp.branchId,
       backupType: 'manual',
     });
-    return { backup: meta };
+    const pruned = pruneExpiredBackups(db, emp.branchId, settings.backupRetentionDays);
+    return { backup: meta, pruned };
   });
 
   app.post('/api/admin/backups/:id/verify-restore', async (req) => {
@@ -562,6 +694,22 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
     return { verified: res.integrityOk, testedPath: res.restoredTo };
   });
 
+  app.post('/api/admin/backups/:id/rotate-key', async (req) => {
+    const emp = requireAuth(req.headers.authorization, 'admin:backups');
+    const { id } = req.params as { id: string };
+    const body = req.body as { oldSecret: string; newSecret: string };
+    const rec = db
+      .prepare('SELECT id FROM backup_records WHERE id = ? AND branch_id = ?')
+      .get(id, emp.branchId) as { id: string } | undefined;
+    if (!rec) throw new Error('Backup record not found');
+    return rotateBackupEncryptionKey({
+      db,
+      backupId: id,
+      oldSecret: body.oldSecret,
+      newSecret: body.newSecret,
+    });
+  });
+
   app.post('/api/admin/dev-seed', async (req) => {
     const emp = requireAuth(req.headers.authorization, 'admin:settings');
     return seedOptionalDevCafeData(db, emp.organizationId, emp.branchId);
@@ -569,12 +717,49 @@ export function buildLocalServer(options?: { dbPath?: string }): LocalServerCont
 
   app.addHook('onReady', async () => {
     const wss = new WebSocketServer({ server: app.server, path: '/ws' });
-    wss.on('connection', (socket) => {
-      wsClients.add(socket);
-      socket.send(JSON.stringify({ event: 'ws:connected', timestamp: new Date().toISOString() }));
-      socket.on('close', () => wsClients.delete(socket));
+    wss.on('connection', (socket, req) => {
+      const remoteIp = normalizeIp(req.socket.remoteAddress);
+      if (!isClientIpAllowed(remoteIp, networkConfig.mode, networkConfig.allowedSubnets)) {
+        socket.close(4003, 'UNTRUSTED_NETWORK_SUBNET');
+        return;
+      }
+
+      // Authenticate WebSocket connection via Authorization header, query ?token=, or Sec-WebSocket-Protocol
+      const authHeader = req.headers.authorization;
+      let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+      if (!token && req.url) {
+        try {
+          const url = new URL(req.url, 'http://localhost');
+          token = url.searchParams.get('token');
+        } catch {
+          token = null;
+        }
+      }
+      if (!token && typeof req.headers['sec-websocket-protocol'] === 'string') {
+        const parts = req.headers['sec-websocket-protocol'].split(',').map((s) => s.trim());
+        if (parts.length >= 2 && parts[0] === 'momento-auth') {
+          token = parts[1];
+        }
+      }
+
+      const employee = verifySessionToken(db, token);
+      if (!employee) {
+        socket.close(4001, 'UNAUTHORIZED');
+        return;
+      }
+
+      const clientEntry: AuthenticatedWsClient = { socket, employee };
+      wsClients.add(clientEntry);
+      socket.send(
+        JSON.stringify({
+          event: 'ws:connected',
+          branchId: employee.branchId,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      socket.on('close', () => wsClients.delete(clientEntry));
     });
   });
 
-  return { app, db, broadcast };
+  return { app, db, networkConfig, broadcast };
 }

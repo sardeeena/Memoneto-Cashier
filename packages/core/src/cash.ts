@@ -111,7 +111,7 @@ export function recordCashMovement(
     let authorizerId = actor.id;
     if (!hasPermission(actor.permissions, 'cash:movement')) {
       if (!input.overridePin) throw new Error('CASH_MOVEMENT_OVERRIDE_REQUIRED');
-      const auth = verifyOverridePin(db, actor.organizationId, input.overridePin, 'cash:movement');
+      const auth = verifyOverridePin(db, actor.organizationId, input.overridePin, 'cash:movement', actor.branchId);
       authorizerId = auth.id;
     }
 
@@ -207,7 +207,7 @@ export function closeCashShift(
       }
       if (!hasPermission(actor.permissions, 'cash:shift_override')) {
         if (!input.overridePin) throw new Error('SHIFT_VARIANCE_OVERRIDE_REQUIRED');
-        const auth = verifyOverridePin(db, actor.organizationId, input.overridePin, 'cash:shift_override');
+        const auth = verifyOverridePin(db, actor.organizationId, input.overridePin, 'cash:shift_override', actor.branchId);
         authorizerId = auth.id;
       }
     }

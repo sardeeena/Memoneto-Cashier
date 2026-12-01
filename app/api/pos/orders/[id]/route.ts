@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { handleApiError, requireApiAuth } from '@/lib/server/api-context';
-import { getOrderDetails, payOrder, reprintOrderReceipt, voidOrder, refundOrder, splitOrderItemsToNewBill } from '@momento/core';
-import { payOrderSchema, refundOrderSchema, voidOrderSchema } from '@momento/validation';
+import { addItemsToOrder, getOrderDetails, payOrder, reprintOrderReceipt, voidOrder, refundOrder, splitOrderItemsToNewBill } from '@momento/core';
+import { addOrderItemsSchema, payOrderSchema, refundOrderSchema, voidOrderSchema } from '@momento/validation';
 import { confirmManualPrint } from '@momento/printing';
 
 export async function GET(
@@ -56,6 +56,11 @@ export async function POST(
     if (action === 'refund') {
       const parsed = refundOrderSchema.parse(body);
       return NextResponse.json(refundOrder(db, actor, id, parsed));
+    }
+
+    if (action === 'add_items') {
+      const parsed = addOrderItemsSchema.parse(body);
+      return NextResponse.json(addItemsToOrder(db, actor, id, parsed));
     }
 
     if (action === 'split') {

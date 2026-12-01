@@ -1,0 +1,22 @@
+appId: com.momento.pos
+productName: MOMENTO POS
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: MOMENTO-POS-Setup-${version}-${arch}.exe
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+extraMetadata:
+  main: dist/main.js

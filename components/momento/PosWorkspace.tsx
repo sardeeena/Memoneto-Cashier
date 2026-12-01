@@ -96,12 +96,12 @@ export function PosWorkspace({
     printJobs?: Array<Record<string, unknown>>;
   } | null>(null);
   const [showPayModal, setShowPayModal] = useState(false);
-  const [payMethod, setPayMethod] = useState<'cash' | 'card' | 'wallet' | 'bank_transfer' | 'loyalty'>('cash');
+  const [payMethod, setPayMethod] = useState<'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer' | 'loyalty'>('cash');
   const [payAmountEgp, setPayAmountEgp] = useState('');
   const [tenderedEgp, setTenderedEgp] = useState('');
   const [payReference, setPayReference] = useState('');
   const [splitLines, setSplitLines] = useState<
-    Array<{ method: 'cash' | 'card' | 'wallet' | 'bank_transfer' | 'loyalty'; amountPiastres: number; tenderedPiastres?: number; reference?: string }>
+    Array<{ method: 'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer' | 'loyalty'; amountPiastres: number; tenderedPiastres?: number; reference?: string }>
   >([]);
   const [simulatePrinterFailure, setSimulatePrinterFailure] = useState(false);
   const [lastPrintJob, setLastPrintJob] = useState<Record<string, unknown> | null>(null);
@@ -117,7 +117,7 @@ export function PosWorkspace({
   const [vrReason, setVrReason] = useState('');
   const [vrPin, setVrPin] = useState('');
   const [vrAmountEgp, setVrAmountEgp] = useState('');
-  const [vrMethod, setVrMethod] = useState<'cash' | 'card' | 'wallet' | 'bank_transfer'>('cash');
+  const [vrMethod, setVrMethod] = useState<'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer'>('cash');
   const [vrRestoreStock, setVrRestoreStock] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -1094,7 +1094,7 @@ export function PosWorkspace({
                 Number(activeOrderDetails.order.total_piastres) && (
                 <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-1.5">
-                    {(['cash', 'card', 'wallet', 'bank_transfer', 'loyalty'] as const).map((m) => (
+                    {(['cash', 'card', 'meeza', 'wallet', 'bank_transfer', 'loyalty'] as const).map((m) => (
                       <button
                         key={m}
                         type="button"
@@ -1109,6 +1109,8 @@ export function PosWorkspace({
                           ? t.cashMethod
                           : m === 'card'
                           ? t.cardMethod
+                          : m === 'meeza'
+                          ? t.meezaMethod
                           : m === 'wallet'
                           ? t.walletMethod
                           : m === 'bank_transfer'
@@ -1299,11 +1301,12 @@ export function PosWorkspace({
                     <label className="block text-xs text-stone-500 mb-1">Method</label>
                     <select
                       value={vrMethod}
-                      onChange={(e) => setVrMethod(e.target.value as 'cash' | 'card' | 'wallet' | 'bank_transfer')}
+                      onChange={(e) => setVrMethod(e.target.value as 'cash' | 'card' | 'meeza' | 'wallet' | 'bank_transfer')}
                       className="w-full min-h-[42px] px-3 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-xs"
                     >
                       <option value="cash">Cash</option>
                       <option value="card">Card</option>
+                      <option value="meeza">Meeza</option>
                       <option value="wallet">Wallet</option>
                       <option value="bank_transfer">Bank Transfer</option>
                     </select>

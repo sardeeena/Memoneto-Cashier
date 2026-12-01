@@ -86,10 +86,31 @@ export function getSyncSummary(db: SqliteDatabase, branchId: string) {
     )
     .all(branchId);
 
+  const lastSyncRow = db
+    .prepare(
+      `SELECT MAX(synced_at) as last_synced_at FROM outbox_events WHERE branch_id = ? AND status = 'synced'`
+    )
+    .get(branchId) as { last_synced_at: string | null } | undefined;
+
+  const oldestPendingRow = db
+    .prepare(
+      `SELECT MIN(created_at) as oldest_pending_at FROM outbox_events WHERE branch_id = ? AND status IN ('pending', 'failed')`
+    )
+    .get(branchId) as { oldest_pending_at: string | null } | undefined;
+
+  const lastSuccessfulSyncAt = lastSyncRow?.last_synced_at || null;
+  const oldestPendingMs = oldestPendingRow?.oldest_pending_at
+    ? new Date(oldestPendingRow.oldest_pending_at).getTime()
+    : null;
+  const isStale =
+    oldestPendingMs !== null && Date.now() - oldestPendingMs > 15 * 60_000;
+
   return {
     cloudConfigured: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
     counts: map,
     deadLetterCount: dlqCount,
+    lastSuccessfulSyncAt,
+    isStale,
     recentEvents,
     deadLetters,
   };
