@@ -364,8 +364,8 @@ export function validateDeviceAccess(
 export function authenticateEmployee(
   db: SqliteDatabase,
   input:
-    | { mode: 'password'; username: string; password: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean }
-    | { mode: 'pin'; pin: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean }
+    | { mode: 'password'; username: string; password: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean; requireApproval?: boolean }
+    | { mode: 'pin'; pin: string; deviceId?: string; deviceToken?: string; ipAddress?: string; isLoopback?: boolean; requireApproval?: boolean }
 ): { token: string; employee: AuthEmployee } {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -374,7 +374,7 @@ export function authenticateEmployee(
     input.isLoopback ??
     (ipAddress === 'local' || ipAddress === '127.0.0.1' || ipAddress === '::1' || ipAddress === '::ffff:127.0.0.1');
   const deviceId = input.deviceId || process.env.MOMENTO_DEVICE_ID || (isLoopback ? 'pos-cashier-01' : `lan-${ipAddress}`);
-  const requireApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true';
+  const requireApproval = input.requireApproval ?? process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true';
 
   const deviceCheck = validateDeviceAccess(db, {
     deviceId,
@@ -530,12 +530,14 @@ export function authenticateEmployee(
   return { token, employee: mapEmployee(matchedRow) };
 }
 
-export function verifySessionToken(db: SqliteDatabase, token: string | null | undefined): AuthEmployee | null {
+export function verifySessionToken(
+  db: SqliteDatabase,
+  token: string | null | undefined,
+  requireApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true'
+): AuthEmployee | null {
   if (!token) return null;
   const tokenHash = hashSessionToken(token);
   const nowIso = new Date().toISOString();
-  const requireApproval = process.env.MOMENTO_REQUIRE_DEVICE_APPROVAL === 'true';
-
   const row = db
     .prepare(
       `SELECT e.*, d.is_approved as device_approved, d.ip_address as device_ip
@@ -551,7 +553,7 @@ export function verifySessionToken(db: SqliteDatabase, token: string | null | un
     .get(tokenHash, nowIso) as (EmployeeRow & { device_approved?: number | null; device_ip?: string | null }) | undefined;
 
   if (!row) return null;
-  if (requireApproval && row.device_approved === 0) {
+  if (requireApproval && row.device_approved !== 1) {
     const devIp = row.device_ip || '';
     const isLoopback = devIp === '' || devIp === 'local' || devIp === '127.0.0.1' || devIp === '::1';
     if (!isLoopback) {
